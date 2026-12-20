@@ -15,6 +15,42 @@ export interface LoginResponse {
   user: UserSummary;
 }
 
+export interface PasswordResetResponse {
+  status: string;
+  message: string;
+}
+
+export type InvitationRole = "editor" | "invited_reviewer";
+
+export interface InvitationCreateRequest {
+  invited_email: string;
+  role: InvitationRole;
+  expires_in_hours?: number | null;
+}
+
+export interface InvitationCreateResponse {
+  id: string;
+  firm_id: string;
+  matter_id: string;
+  invited_email: string;
+  role: string;
+  expires_at: string;
+  token: string;
+}
+
+export interface InvitationAcceptResponse {
+  status: string;
+  firm_id: string;
+  matter_id: string;
+  role: string;
+}
+
+export interface MemberRemoveResponse {
+  status: string;
+  matter_id: string;
+  user_id: string;
+}
+
 export interface MatterSummary {
   id: string;
   name: string;
@@ -106,6 +142,7 @@ export interface SearchResponse {
   query: string;
   results: SearchResultItem[];
   unindexed_count: number;
+  truncated?: boolean;
 }
 
 export interface DocxRun {

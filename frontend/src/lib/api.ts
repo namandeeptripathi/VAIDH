@@ -15,12 +15,17 @@ import type {
   EditableDocumentSummary,
   ExecuteMergeResponse,
   FolderItem,
+  InvitationAcceptResponse,
+  InvitationCreateRequest,
+  InvitationCreateResponse,
   LoginResponse,
   MatterDetail,
   MatterMemberItem,
   MatterSummary,
+  MemberRemoveResponse,
   MergePreviewResponse,
   MergeRecordItem,
+  PasswordResetResponse,
   ReferenceItem,
   ReviewApprovalItem,
   ReviewCommentItem,
@@ -572,6 +577,45 @@ export const api = {
     return request<UndoAISuggestionResponse>(
       `/api/v1/ai/suggestions/${encodeURIComponent(suggestionId)}/undo`,
       { method: "POST", body: JSON.stringify({}) },
+    );
+  },
+  requestPasswordReset(email: string): Promise<PasswordResetResponse> {
+    return request<PasswordResetResponse>("/api/v1/auth/password-reset/request", {
+      method: "POST",
+      body: JSON.stringify({ email }),
+    });
+  },
+  confirmPasswordReset(
+    token: string,
+    newPassword: string,
+  ): Promise<PasswordResetResponse> {
+    return request<PasswordResetResponse>("/api/v1/auth/password-reset/confirm", {
+      method: "POST",
+      body: JSON.stringify({ token, new_password: newPassword }),
+    });
+  },
+  createInvitation(
+    matterId: string,
+    payload: InvitationCreateRequest,
+  ): Promise<InvitationCreateResponse> {
+    return request<InvitationCreateResponse>(
+      `/api/v1/matters/${encodeURIComponent(matterId)}/invitations`,
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+  },
+  acceptInvitation(token: string): Promise<InvitationAcceptResponse> {
+    return request<InvitationAcceptResponse>("/api/v1/invitations/accept", {
+      method: "POST",
+      body: JSON.stringify({ token }),
+    });
+  },
+  removeMatterMember(
+    matterId: string,
+    targetUserId: string,
+  ): Promise<MemberRemoveResponse> {
+    return request<MemberRemoveResponse>(
+      `/api/v1/matters/${encodeURIComponent(matterId)}/members/${encodeURIComponent(targetUserId)}`,
+      { method: "DELETE" },
     );
   },
 };
