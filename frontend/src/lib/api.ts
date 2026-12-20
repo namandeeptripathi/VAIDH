@@ -1,0 +1,577 @@
+import type {
+  AcceptAISuggestionResponse,
+  AIActionType,
+  AICaseInstructionItem,
+  AIRequestItem,
+  AISuggestionItem,
+  BranchDetail,
+  UndoAISuggestionResponse,
+  BranchSummary,
+  CommentItem,
+  ConflictResolutionInput,
+  DocumentItem,
+  DocxPreviewResponse,
+  EditableDocumentDetail,
+  EditableDocumentSummary,
+  ExecuteMergeResponse,
+  FolderItem,
+  LoginResponse,
+  MatterDetail,
+  MatterMemberItem,
+  MatterSummary,
+  MergePreviewResponse,
+  MergeRecordItem,
+  ReferenceItem,
+  ReviewApprovalItem,
+  ReviewCommentItem,
+  ReviewRequestDetail,
+  ReviewRequestItem,
+  RevisionConflictInfo,
+  RevisionDetail,
+  RevisionSummaryItem,
+  SaveRevisionResponse,
+  SearchResponse,
+  StructuredContent,
+  UserSummary,
+  WorkspaceListingResponse,
+} from "./types";
+
+export const API_BASE =
+  process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/+$/, "") ??
+  "http://localhost:8000";
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly conflict?: RevisionConflictInfo;
+
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    conflict?: RevisionConflictInfo,
+  ) {
+    super(message);
+    this.status = status;
+    this.code = code;
+    this.conflict = conflict;
+  }
+}
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const isFormData = init.body instanceof FormData;
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    ...(init.headers as Record<string, string> | undefined),
+  };
+  if (!isFormData && !headers["Content-Type"]) {
+    headers["Content-Type"] = "application/json";
+  }
+
+  const response = await fetch(`${API_BASE}${path}`, {
+    ...init,
+    credentials: "include",
+    cache: "no-store",
+    headers,
+  });
+
+  if (!response.ok) {
+    let code = `http_${response.status}`;
+    let message = response.statusText || "Request failed";
+    let conflict: RevisionConflictInfo | undefined;
+    try {
+      const data = await response.json();
+      if (data?.error?.code) code = data.error.code;
+      if (data?.error?.message) message = data.error.message;
+      if (data?.error?.conflict) conflict = data.error.conflict as RevisionConflictInfo;
+    } catch {
+      // Keep fallback message.
+    }
+    throw new ApiError(response.status, code, message, conflict);
+  }
+
+  if (response.status === 204 || response.headers.get("content-length") === "0") {
+    return undefined as T;
+  }
+
+  return (await response.json()) as T;
+}
+
+export const api = {
+  login(email: string, password: string): Promise<LoginResponse> {
+    return request<LoginResponse>("/api/v1/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ email, password }),
+    });
+  },
+  logout(): Promise<{ status: string }> {
+    return request<{ status: string }>("/api/v1/auth/logout", {
+      method: "POST",
+    });
+  },
+  me(): Promise<UserSummary> {
+    return request<UserSummary>("/api/v1/auth/me");
+  },
+  listMatters(): Promise<MatterSummary[]> {
+    return request<MatterSummary[]>("/api/v1/matters");
+  },
+  getMatter(matterId: string): Promise<MatterDetail> {
+    return request<MatterDetail>(`/api/v1/matters/${encodeURIComponent(matterId)}`);
+  },
+  listMatterMembers(matterId: string): Promise<MatterMemberItem[]> {
+    return request<MatterMemberItem[]>(
+      `/api/v1/matters/${encodeURIComponent(matterId)}/members`,
+    );
+  },
+  listWorkspace(matterId: string, folderId: string | null): Promise<WorkspaceListingResponse> {
+    const query = folderId ? `?folder_id=${encodeURIComponent(folderId)}` : "";
+    return request<WorkspaceListingResponse>(
+      `/api/v1/matters/${encodeURIComponent(matterId)}/workspace${query}`,
+    );
+  },
+  createFolder(
+    matterId: string,
+    name: string,
+    parentId: string | null,
+  ): Promise<FolderItem> {
+    return request<FolderItem>(`/api/v1/matters/${encodeURIComponent(matterId)}/folders`, {
+      method: "POST",
+      body: JSON.stringify({ name, parent_id: parentId }),
+    });
+  },
+  renameFolder(folderId: string, name: string): Promise<FolderItem> {
+    return request<FolderItem>(`/api/v1/folders/${encodeURIComponent(folderId)}/rename`, {
+      method: "PATCH",
+      body: JSON.stringify({ name }),
+    });
+  },
+  moveFolder(folderId: string, targetParentId: string | null): Promise<FolderItem> {
+    return request<FolderItem>(`/api/v1/folders/${encodeURIComponent(folderId)}/move`, {
+      method: "PATCH",
+      body: JSON.stringify({ target_parent_id: targetParentId }),
+    });
+  },
+  deleteFolder(folderId: string): Promise<{ status: string; folder_id: string }> {
+    return request(`/api/v1/folders/${encodeURIComponent(folderId)}`, {
+      method: "DELETE",
+    });
+  },
+  uploadDocument(
+    matterId: string,
+    file: File,
+    folderId: string | null,
+  ): Promise<DocumentItem> {
+    const formData = new FormData();
+    formData.append("file", file);
+    if (folderId) {
+      formData.append("folder_id", folderId);
+    }
+    return request<DocumentItem>(`/api/v1/matters/${encodeURIComponent(matterId)}/documents`, {
+      method: "POST",
+      body: formData,
+    });
+  },
+  renameDocument(documentId: string, displayName: string): Promise<DocumentItem> {
+    return request<DocumentItem>(`/api/v1/documents/${encodeURIComponent(documentId)}/rename`, {
+      method: "PATCH",
+      body: JSON.stringify({ display_name: displayName }),
+    });
+  },
+  moveDocument(documentId: string, targetFolderId: string | null): Promise<DocumentItem> {
+    return request<DocumentItem>(`/api/v1/documents/${encodeURIComponent(documentId)}/move`, {
+      method: "PATCH",
+      body: JSON.stringify({ target_folder_id: targetFolderId }),
+    });
+  },
+  searchMatter(matterId: string, query: string): Promise<SearchResponse> {
+    return request<SearchResponse>(
+      `/api/v1/matters/${encodeURIComponent(matterId)}/search?q=${encodeURIComponent(query)}`,
+    );
+  },
+  previewDocx(documentId: string): Promise<DocxPreviewResponse> {
+    return request<DocxPreviewResponse>(
+      `/api/v1/documents/${encodeURIComponent(documentId)}/preview`,
+    );
+  },
+  previewUrl(documentId: string): string {
+    return `${API_BASE}/api/v1/documents/${encodeURIComponent(documentId)}/preview`;
+  },
+  downloadUrl(documentId: string): string {
+    return `${API_BASE}/api/v1/documents/${encodeURIComponent(documentId)}/download`;
+  },
+
+  // --- Milestone 3: Editable documents, immutable revisions, comments, references ---
+  listEditableDocuments(matterId: string): Promise<EditableDocumentSummary[]> {
+    return request<EditableDocumentSummary[]>(
+      `/api/v1/matters/${encodeURIComponent(matterId)}/editable-documents`,
+    );
+  },
+  createEditableDocument(
+    matterId: string,
+    title: string,
+    changeSummary = "Initial draft",
+  ): Promise<EditableDocumentDetail> {
+    return request<EditableDocumentDetail>(
+      `/api/v1/matters/${encodeURIComponent(matterId)}/editable-documents`,
+      {
+        method: "POST",
+        body: JSON.stringify({ title, change_summary: changeSummary }),
+      },
+    );
+  },
+  createEditableFromSource(
+    documentId: string,
+    title?: string,
+  ): Promise<EditableDocumentDetail> {
+    return request<EditableDocumentDetail>(
+      `/api/v1/documents/${encodeURIComponent(documentId)}/editable-copy`,
+      {
+        method: "POST",
+        body: JSON.stringify({ title: title ?? null }),
+      },
+    );
+  },
+  getEditableDocument(editableDocId: string): Promise<EditableDocumentDetail> {
+    return request<EditableDocumentDetail>(
+      `/api/v1/editable-documents/${encodeURIComponent(editableDocId)}`,
+    );
+  },
+  listRevisions(editableDocId: string): Promise<RevisionSummaryItem[]> {
+    return request<RevisionSummaryItem[]>(
+      `/api/v1/editable-documents/${encodeURIComponent(editableDocId)}/revisions`,
+    );
+  },
+  getRevision(editableDocId: string, revisionId: string): Promise<RevisionDetail> {
+    return request<RevisionDetail>(
+      `/api/v1/editable-documents/${encodeURIComponent(editableDocId)}/revisions/${encodeURIComponent(revisionId)}`,
+    );
+  },
+  saveRevision(
+    editableDocId: string,
+    payload: {
+      base_revision_id: string;
+      content: StructuredContent;
+      change_summary: string;
+      idempotency_key: string;
+    },
+  ): Promise<SaveRevisionResponse> {
+    return request<SaveRevisionResponse>(
+      `/api/v1/editable-documents/${encodeURIComponent(editableDocId)}/revisions`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+  listComments(editableDocId: string): Promise<CommentItem[]> {
+    return request<CommentItem[]>(
+      `/api/v1/editable-documents/${encodeURIComponent(editableDocId)}/comments`,
+    );
+  },
+  createComment(
+    editableDocId: string,
+    payload: { revision_id: string; block_id: string | null; body: string },
+  ): Promise<CommentItem> {
+    return request<CommentItem>(
+      `/api/v1/editable-documents/${encodeURIComponent(editableDocId)}/comments`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+  resolveComment(commentId: string): Promise<CommentItem> {
+    return request<CommentItem>(
+      `/api/v1/comments/${encodeURIComponent(commentId)}/resolve`,
+      { method: "PATCH" },
+    );
+  },
+  reopenComment(commentId: string): Promise<CommentItem> {
+    return request<CommentItem>(
+      `/api/v1/comments/${encodeURIComponent(commentId)}/reopen`,
+      { method: "PATCH" },
+    );
+  },
+  listReferences(editableDocId: string): Promise<ReferenceItem[]> {
+    return request<ReferenceItem[]>(
+      `/api/v1/editable-documents/${encodeURIComponent(editableDocId)}/references`,
+    );
+  },
+  createReference(
+    editableDocId: string,
+    payload: {
+      revision_id: string;
+      block_id: string | null;
+      source_document_id: string;
+      source_location: string;
+      note: string | null;
+    },
+  ): Promise<ReferenceItem> {
+    return request<ReferenceItem>(
+      `/api/v1/editable-documents/${encodeURIComponent(editableDocId)}/references`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+  deleteReference(referenceId: string): Promise<{ status: string; reference_id: string }> {
+    return request(`/api/v1/references/${encodeURIComponent(referenceId)}`, {
+      method: "DELETE",
+    });
+  },
+
+  // --- Milestone 4: Branching, Review Workflow, Approvals & Three-Way Merge ---
+  listBranches(editableDocId: string): Promise<BranchSummary[]> {
+    return request<BranchSummary[]>(
+      `/api/v1/editable-documents/${encodeURIComponent(editableDocId)}/branches`,
+    );
+  },
+  createBranch(
+    editableDocId: string,
+    payload: { name: string; base_revision_id: string },
+  ): Promise<BranchDetail> {
+    return request<BranchDetail>(
+      `/api/v1/editable-documents/${encodeURIComponent(editableDocId)}/branches`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+  getBranch(editableDocId: string, branchId: string): Promise<BranchDetail> {
+    return request<BranchDetail>(
+      `/api/v1/editable-documents/${encodeURIComponent(editableDocId)}/branches/${encodeURIComponent(branchId)}`,
+    );
+  },
+  listBranchRevisions(editableDocId: string, branchId: string): Promise<RevisionSummaryItem[]> {
+    return request<RevisionSummaryItem[]>(
+      `/api/v1/editable-documents/${encodeURIComponent(editableDocId)}/branches/${encodeURIComponent(branchId)}/revisions`,
+    );
+  },
+  saveBranchRevision(
+    editableDocId: string,
+    branchId: string,
+    payload: {
+      base_revision_id: string;
+      content: StructuredContent;
+      change_summary: string;
+      idempotency_key: string;
+    },
+  ): Promise<SaveRevisionResponse> {
+    return request<SaveRevisionResponse>(
+      `/api/v1/editable-documents/${encodeURIComponent(editableDocId)}/branches/${encodeURIComponent(branchId)}/revisions`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+  listReviews(editableDocId: string): Promise<ReviewRequestItem[]> {
+    return request<ReviewRequestItem[]>(
+      `/api/v1/editable-documents/${encodeURIComponent(editableDocId)}/reviews`,
+    );
+  },
+  createReview(
+    editableDocId: string,
+    payload: {
+      source_branch_id: string;
+      target_branch_id?: string | null;
+      summary: string;
+      submit_immediately: boolean;
+      idempotency_key?: string;
+    },
+  ): Promise<ReviewRequestItem> {
+    return request<ReviewRequestItem>(
+      `/api/v1/editable-documents/${encodeURIComponent(editableDocId)}/reviews`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+  getReview(reviewId: string): Promise<ReviewRequestDetail> {
+    return request<ReviewRequestDetail>(`/api/v1/reviews/${encodeURIComponent(reviewId)}`);
+  },
+  submitReview(reviewId: string): Promise<ReviewRequestItem> {
+    return request<ReviewRequestItem>(
+      `/api/v1/reviews/${encodeURIComponent(reviewId)}/submit`,
+      { method: "POST" },
+    );
+  },
+  addReviewComment(reviewId: string, body: string): Promise<ReviewCommentItem> {
+    return request<ReviewCommentItem>(
+      `/api/v1/reviews/${encodeURIComponent(reviewId)}/comments`,
+      {
+        method: "POST",
+        body: JSON.stringify({ body }),
+      },
+    );
+  },
+  decideReview(
+    reviewId: string,
+    payload: {
+      decision: "approved" | "changes_requested";
+      note: string;
+      expected_source_revision_id: string;
+      expected_target_revision_id: string;
+      expected_resolved_content_sha256?: string;
+      idempotency_key: string;
+    },
+  ): Promise<ReviewApprovalItem> {
+    return request<ReviewApprovalItem>(
+      `/api/v1/reviews/${encodeURIComponent(reviewId)}/decision`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+  getMergePreview(
+    editableDocId: string,
+    sourceBranchId: string,
+    targetBranchId: string,
+  ): Promise<MergePreviewResponse> {
+    return request<MergePreviewResponse>(
+      `/api/v1/editable-documents/${encodeURIComponent(editableDocId)}/merge-preview?source_branch_id=${encodeURIComponent(sourceBranchId)}&target_branch_id=${encodeURIComponent(targetBranchId)}`,
+    );
+  },
+  computeResolvedMergePreview(
+    editableDocId: string,
+    payload: {
+      source_branch_id: string;
+      target_branch_id: string;
+      resolutions: ConflictResolutionInput[];
+    },
+  ): Promise<MergePreviewResponse> {
+    return request<MergePreviewResponse>(
+      `/api/v1/editable-documents/${encodeURIComponent(editableDocId)}/merge-preview`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+  executeMerge(
+    editableDocId: string,
+    payload: {
+      source_branch_id: string;
+      target_branch_id: string;
+      review_request_id: string;
+      expected_source_revision_id: string;
+      expected_target_revision_id: string;
+      expected_common_ancestor_revision_id: string;
+      resolutions: ConflictResolutionInput[];
+      change_summary: string;
+      idempotency_key: string;
+    },
+  ): Promise<ExecuteMergeResponse> {
+    return request<ExecuteMergeResponse>(
+      `/api/v1/editable-documents/${encodeURIComponent(editableDocId)}/merge`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+  listMerges(editableDocId: string): Promise<MergeRecordItem[]> {
+    return request<MergeRecordItem[]>(
+      `/api/v1/editable-documents/${encodeURIComponent(editableDocId)}/merges`,
+    );
+  },
+
+  // Milestone 6: AI-assisted legal document intelligence
+  listAIInstructions(matterId: string): Promise<AICaseInstructionItem[]> {
+    return request<AICaseInstructionItem[]>(
+      `/api/v1/matters/${encodeURIComponent(matterId)}/ai/instructions`,
+    );
+  },
+  createAIInstruction(
+    matterId: string,
+    payload: { title: string; body: string; source_document_id?: string | null },
+  ): Promise<AICaseInstructionItem> {
+    return request<AICaseInstructionItem>(
+      `/api/v1/matters/${encodeURIComponent(matterId)}/ai/instructions`,
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+  },
+  deleteAIInstruction(matterId: string, instructionId: string): Promise<void> {
+    return request<void>(
+      `/api/v1/matters/${encodeURIComponent(matterId)}/ai/instructions/${encodeURIComponent(instructionId)}`,
+      { method: "DELETE" },
+    );
+  },
+  listAIRequests(editableDocId: string): Promise<AIRequestItem[]> {
+    return request<AIRequestItem[]>(
+      `/api/v1/editable-documents/${encodeURIComponent(editableDocId)}/ai/requests`,
+    );
+  },
+  submitAIRequest(
+    editableDocId: string,
+    payload: {
+      branch_id: string;
+      base_revision_id?: string | null;
+      action: AIActionType;
+      selected_block_ids?: string[];
+      instruction?: string | null;
+      case_instruction_ids?: string[];
+      source_document_ids?: string[];
+      comparison_revision_id?: string | null;
+      comparison_source_document_id?: string | null;
+      execute_immediately?: boolean;
+    },
+  ): Promise<AIRequestItem> {
+    return request<AIRequestItem>(
+      `/api/v1/editable-documents/${encodeURIComponent(editableDocId)}/ai/requests`,
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+  },
+  cancelAIRequest(requestId: string): Promise<AIRequestItem> {
+    return request<AIRequestItem>(
+      `/api/v1/ai/requests/${encodeURIComponent(requestId)}/cancel`,
+      { method: "POST" },
+    );
+  },
+  retryAIRequest(requestId: string): Promise<AIRequestItem> {
+    return request<AIRequestItem>(
+      `/api/v1/ai/requests/${encodeURIComponent(requestId)}/retry`,
+      { method: "POST" },
+    );
+  },
+  deliverAIReply(
+    requestId: string,
+    payload: {
+      attempt_id?: string | null;
+      delivery_idempotency_key?: string | null;
+      proposed_text?: string | null;
+      simulate_error_code?: string | null;
+      simulate_error_message?: string | null;
+    },
+  ): Promise<{ request: AIRequestItem; suggestion: AISuggestionItem | null; replayed: boolean; reason: string }> {
+    return request(
+      `/api/v1/ai/requests/${encodeURIComponent(requestId)}/deliver`,
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+  },
+  acceptAISuggestion(
+    suggestionId: string,
+    payload: { accept_idempotency_key?: string; change_summary?: string } = {},
+  ): Promise<AcceptAISuggestionResponse> {
+    return request<AcceptAISuggestionResponse>(
+      `/api/v1/ai/suggestions/${encodeURIComponent(suggestionId)}/accept`,
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+  },
+  rejectAISuggestion(suggestionId: string, reason?: string): Promise<AISuggestionItem> {
+    return request<AISuggestionItem>(
+      `/api/v1/ai/suggestions/${encodeURIComponent(suggestionId)}/reject`,
+      { method: "POST", body: JSON.stringify({ reason }) },
+    );
+  },
+  undoAISuggestion(suggestionId: string): Promise<UndoAISuggestionResponse> {
+    return request<UndoAISuggestionResponse>(
+      `/api/v1/ai/suggestions/${encodeURIComponent(suggestionId)}/undo`,
+      { method: "POST", body: JSON.stringify({}) },
+    );
+  },
+};
