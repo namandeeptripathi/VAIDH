@@ -157,6 +157,7 @@ def _decrypt_source_text(storage: EncryptedFileStorage, doc: Document) -> str:
             document_id=doc.id,
             matter_id=doc.matter_id,
             firm_id=doc.firm_id,
+            key_id=doc.extracted_text_key_id,
         )
     except (StorageError, StorageIntegrityError):
         return ""
@@ -267,11 +268,13 @@ def build_ai_context(
                 row.title_ciphertext_b64,
                 nonce_b64=row.title_nonce_b64,
                 aad=ai_instruction_title_aad(row.id, row.matter_id, row.firm_id),
+                key_id=row.key_id,
             )
             body = storage.decrypt_scoped_text(
                 row.body_ciphertext_b64,
                 nonce_b64=row.body_nonce_b64,
                 aad=ai_instruction_body_aad(row.id, row.matter_id, row.firm_id),
+                key_id=row.key_id,
             )
             instruction_contexts.append(
                 CaseInstructionContext(

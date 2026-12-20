@@ -116,11 +116,13 @@ def serialize_case_instruction(
         row.title_ciphertext_b64,
         nonce_b64=row.title_nonce_b64,
         aad=ai_instruction_title_aad(row.id, row.matter_id, row.firm_id),
+        key_id=row.key_id,
     )
     body = storage.decrypt_scoped_text(
         row.body_ciphertext_b64,
         nonce_b64=row.body_nonce_b64,
         aad=ai_instruction_body_aad(row.id, row.matter_id, row.firm_id),
+        key_id=row.key_id,
     )
     return AICaseInstructionItem(
         id=row.id,
@@ -218,11 +220,13 @@ def update_case_instruction(
         row.title_ciphertext_b64,
         nonce_b64=row.title_nonce_b64,
         aad=ai_instruction_title_aad(row.id, row.matter_id, row.firm_id),
+        key_id=row.key_id,
     )
     current_body = storage.decrypt_scoped_text(
         row.body_ciphertext_b64,
         nonce_b64=row.body_nonce_b64,
         aad=ai_instruction_body_aad(row.id, row.matter_id, row.firm_id),
+        key_id=row.key_id,
     )
     new_title = title.strip() if title is not None else current_title
     new_body = body.strip() if body is not None else current_body
@@ -365,6 +369,7 @@ def serialize_suggestion(
             sug.matter_id,
             sug.firm_id,
         ),
+        key_id=sug.result_key_id,
     )
     envelope = _json_loads_safe(payload_raw, {})
     return AISuggestionItem(
@@ -479,6 +484,7 @@ def _build_context_for_stored_request(
             aad=ai_request_instruction_aad(
                 req.id, req.editable_document_id, req.matter_id, req.firm_id
             ),
+            key_id=req.instruction_key_id,
         )
 
     ins_snapshot = _json_loads_safe(req.instruction_snapshot_json, [])
@@ -1151,6 +1157,7 @@ def accept_ai_suggestion(
         aad=ai_suggestion_result_aad(
             sug.id, sug.ai_request_id, sug.editable_document_id, sug.matter_id, sug.firm_id
         ),
+        key_id=sug.result_key_id,
     )
     envelope = _json_loads_safe(payload_raw, {})
     changes = envelope.get("result", {}).get("proposed_changes", [])

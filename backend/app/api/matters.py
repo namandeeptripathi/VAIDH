@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
@@ -27,6 +27,7 @@ from app.security.authorization import (
     AuthorizationService,
     MatterAction,
 )
+from app.security.rate_limit import get_rate_limiter
 from app.security.tokens import generate_token, hash_token
 from app.realtime.hub import get_realtime_hub
 
@@ -167,10 +168,23 @@ def remove_matter_member(
 def create_invitation(
     matter_id: str,
     payload: InvitationCreateRequest,
+    request: Request,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> InvitationCreateResponse:
     settings = get_settings()
+    ip = request.client.host if request.client and request.client.host else "unknown"
+    allowed, retry_after = get_rate_limiter().consume(
+        f"invitation.create:{ip}:{user.id}",
+        max_attempts=settings.invitation_create_rate_limit_attempts,
+        window_seconds=settings.invitation_create_rate_limit_window_seconds,
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many invitation requests. Please try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
     authz = AuthorizationService(db)
     ctx = authz.require_matter_action(user, matter_id, MatterAction.MANAGE_MEMBERS)
 
@@ -215,9 +229,23 @@ def create_invitation(
 @router.post("/invitations/accept", response_model=InvitationAcceptResponse)
 def accept_invitation(
     payload: InvitationAcceptRequest,
+    request: Request,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> InvitationAcceptResponse:
+    settings = get_settings()
+    ip = request.client.host if request.client and request.client.host else "unknown"
+    allowed, retry_after = get_rate_limiter().consume(
+        f"invitation.accept:{ip}:{user.id}",
+        max_attempts=settings.invitation_accept_rate_limit_attempts,
+        window_seconds=settings.invitation_accept_rate_limit_window_seconds,
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many invitation acceptance attempts. Please try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
     token_hash = hash_token(payload.token)
     invitation = db.scalar(select(Invitation).where(Invitation.token_hash == token_hash))
     if not invitation:

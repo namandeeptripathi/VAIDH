@@ -209,6 +209,7 @@ def _to_merge_record_item(
                     record.matter_id,
                     record.firm_id,
                 ),
+                key_id=record.resolution_key_id,
             )
             parsed = json.loads(plaintext)
             if isinstance(parsed, list):
@@ -987,6 +988,7 @@ def get_review_detail(
                 aad=review_comment_aad(
                     c.id, review.id, review.editable_document_id, review.matter_id, review.firm_id
                 ),
+                key_id=c.body_key_id,
             )
         except (StorageError, StorageIntegrityError) as exc:
             logger.error("Failed to decrypt review comment %s.", c.id)
@@ -1018,6 +1020,7 @@ def get_review_detail(
                     aad=review_approval_note_aad(
                         a.id, review.id, review.editable_document_id, review.matter_id, review.firm_id
                     ),
+                    key_id=a.note_key_id,
                 )
             except (StorageError, StorageIntegrityError) as exc:
                 logger.error("Failed to decrypt approval note %s.", a.id)
@@ -1286,6 +1289,7 @@ def decide_review(
                         editable_doc.matter_id,
                         editable_doc.firm_id,
                     ),
+                    key_id=existing.note_key_id,
                 )
             src_branch = db.get(DocumentBranch, review.source_branch_id)
             rev_nums = _rev_number_map(db, {existing.source_revision_id, existing.target_revision_id})

@@ -20,12 +20,17 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import contextmanager
 from dataclasses import dataclass
+import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
 import secrets
 import tempfile
+import time
+from typing import Iterator
 import uuid
 
 from cryptography.exceptions import InvalidTag
@@ -44,6 +49,57 @@ class StorageError(RuntimeError):
 
 class StorageIntegrityError(StorageError):
     """Raised when ciphertext decryption, tag verification, or checksum fails."""
+
+
+class UnknownKeyError(StorageError):
+    """Raised when an object references a key_id absent from the configured key ring."""
+
+
+class StorageBusyError(StorageError):
+    """Raised when a backup quiescence lock prevents mutations past the timeout."""
+
+
+MUTATION_LOCK_FILENAME = ".vaidh_mutation.lock"
+
+
+@contextmanager
+def blob_mutation_lock(
+    storage_root: Path,
+    *,
+    exclusive: bool = False,
+    timeout_seconds: float = 10.0,
+) -> Iterator[None]:
+    """Coordinate encrypted blob mutations (LOCK_SH) with backup snapshots (LOCK_EX).
+
+    - Multiple concurrent uploads/mutations share LOCK_SH with zero contention.
+    - Backup acquires LOCK_EX, waits for in-flight mutations to finish, and blocks
+      new mutations across the entire DB dump + blob archive consistency window.
+    - OS automatically releases flock on process exit/crash.
+    """
+    storage_root.mkdir(parents=True, exist_ok=True)
+    lock_path = storage_root / MUTATION_LOCK_FILENAME
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as exc:
+                if time.monotonic() >= deadline:
+                    kind = "backup quiescence" if exclusive else "blob mutation"
+                    raise StorageBusyError(
+                        f"Timed out waiting for {kind} lock."
+                    ) from exc
+                time.sleep(0.05)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
 
 
 @dataclass(frozen=True)
@@ -72,6 +128,11 @@ class EncryptedTextPayload:
 
 def generate_key_file(key_path: Path | None = None, *, overwrite: bool = False) -> Path:
     """Create a 256-bit AES key file outside the repository with mode 0600."""
+    if get_settings().env == "production":
+        raise StorageError(
+            "Local encryption key-file generation is disabled when VAIDH_ENV=production. "
+            "Provide VAIDH_STORAGE_KEY_B64 from a secret manager instead."
+        )
     target = key_path or Path(get_settings().storage_key_file).expanduser()
     if target.exists() and not overwrite:
         return target
@@ -93,14 +154,21 @@ def generate_key_file(key_path: Path | None = None, *, overwrite: bool = False) 
 def load_encryption_key() -> bytes:
     """Load and validate the 32-byte AES-256-GCM key from env or protected key file."""
     settings = get_settings()
-    if settings.storage_key_b64:
+    key_b64 = (settings.storage_key_b64 or "").strip()
+    if key_b64:
         try:
-            key = base64.b64decode(settings.storage_key_b64.strip(), validate=True)
+            key = base64.b64decode(key_b64, validate=True)
         except Exception as exc:
             raise StorageError("Invalid VAIDH_STORAGE_KEY_B64 encoding.") from exc
         if len(key) != KEY_BYTES:
             raise StorageError("VAIDH_STORAGE_KEY_B64 must decode to exactly 32 bytes.")
         return key
+
+    if settings.env == "production":
+        raise StorageError(
+            "VAIDH_STORAGE_KEY_B64 must be explicitly configured when VAIDH_ENV=production. "
+            "Silent fallback to a local development key file is disabled."
+        )
 
     key_path = Path(settings.storage_key_file).expanduser()
     if not key_path.is_file():
@@ -117,6 +185,36 @@ def load_encryption_key() -> bytes:
     return key
 
 
+def parse_key_ring_json(raw_json: str | None, *, active_key_id: str) -> dict[str, bytes]:
+    """Parse optional VAIDH_STORAGE_PREVIOUS_KEYS_JSON into `{key_id: 32-byte key}`."""
+    if not raw_json or not raw_json.strip():
+        return {}
+    try:
+        parsed = json.loads(raw_json)
+    except Exception as exc:
+        raise StorageError("Invalid VAIDH_STORAGE_PREVIOUS_KEYS_JSON format.") from exc
+    if not isinstance(parsed, dict):
+        raise StorageError("VAIDH_STORAGE_PREVIOUS_KEYS_JSON must be a JSON object.")
+
+    ring: dict[str, bytes] = {}
+    for raw_id, raw_b64 in parsed.items():
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise StorageError("Historical encryption key ID must be a non-empty string.")
+        kid = raw_id.strip()
+        if kid == active_key_id:
+            raise StorageError("Historical key ring must not duplicate the active storage key ID.")
+        if not isinstance(raw_b64, str) or not raw_b64.strip():
+            raise StorageError(f"Historical encryption key for '{kid}' is empty.")
+        try:
+            key_bytes = base64.b64decode(raw_b64.strip(), validate=True)
+        except Exception as exc:
+            raise StorageError(f"Historical encryption key for '{kid}' is not valid base64.") from exc
+        if len(key_bytes) != KEY_BYTES:
+            raise StorageError(f"Historical encryption key for '{kid}' must decode to exactly 32 bytes.")
+        ring[kid] = key_bytes
+    return ring
+
+
 class EncryptedFileStorage:
     """AES-256-GCM private object storage scoped strictly inside `root_dir`."""
 
@@ -126,6 +224,7 @@ class EncryptedFileStorage:
         *,
         key: bytes | None = None,
         key_id: str | None = None,
+        key_ring: dict[str, bytes] | None = None,
     ) -> None:
         settings = get_settings()
         self.root_dir = Path(root_dir or settings.storage_root).expanduser().resolve()
@@ -133,8 +232,46 @@ class EncryptedFileStorage:
         self.key = key if key is not None else load_encryption_key()
         if len(self.key) != KEY_BYTES:
             raise StorageError("Encryption key must be exactly 32 bytes.")
-        self.key_id = key_id or settings.storage_key_id
+        self.key_id = (key_id or settings.storage_key_id).strip()
+        if not self.key_id:
+            raise StorageError("Active storage key ID must be non-empty.")
+
         self._aesgcm = AESGCM(self.key)
+        historical: dict[str, bytes]
+        if key_ring is not None:
+            historical = {}
+            for kid, kbytes in key_ring.items():
+                clean_id = kid.strip()
+                if not clean_id:
+                    raise StorageError("Key ring entry ID must be non-empty.")
+                if len(kbytes) != KEY_BYTES:
+                    raise StorageError(f"Key ring entry '{clean_id}' must be exactly 32 bytes.")
+                if clean_id != self.key_id:
+                    historical[clean_id] = kbytes
+        else:
+            historical = parse_key_ring_json(
+                settings.storage_previous_keys_json,
+                active_key_id=self.key_id,
+            )
+
+        self._cipher_ring: dict[str, AESGCM] = {
+            kid: AESGCM(kbytes) for kid, kbytes in historical.items()
+        }
+        self._cipher_ring[self.key_id] = self._aesgcm
+
+    def available_key_ids(self) -> frozenset[str]:
+        """Return configured key IDs (never key material)."""
+        return frozenset(self._cipher_ring.keys())
+
+    def _cipher_for_key_id(self, key_id: str | None) -> AESGCM:
+        if key_id is None:
+            return self._aesgcm
+        cipher = self._cipher_ring.get(key_id)
+        if cipher is None:
+            raise UnknownKeyError(
+                f"Decryption key ID '{key_id}' is not configured in the active key ring."
+            )
+        return cipher
 
     def _safe_path(self, storage_key: str) -> Path:
         if not storage_key or "/" in storage_key or "\\" in storage_key or ".." in storage_key:
@@ -200,6 +337,7 @@ class EncryptedFileStorage:
         matter_id: str,
         firm_id: str,
         expected_sha256: str | None = None,
+        key_id: str | None = None,
     ) -> bytes:
         path = self._safe_path(storage_key)
         if not path.is_file():
@@ -212,10 +350,11 @@ class EncryptedFileStorage:
         if len(nonce) != NONCE_BYTES:
             raise StorageIntegrityError("Invalid encryption nonce length.")
 
+        cipher = self._cipher_for_key_id(key_id)
         ciphertext = path.read_bytes()
         aad = _aad_bytes(document_id, matter_id, firm_id)
         try:
-            plaintext = self._aesgcm.decrypt(nonce, ciphertext, aad)
+            plaintext = cipher.decrypt(nonce, ciphertext, aad)
         except InvalidTag as exc:
             raise StorageIntegrityError("Stored object failed authenticated decryption.") from exc
 
@@ -261,6 +400,7 @@ class EncryptedFileStorage:
         document_id: str,
         matter_id: str,
         firm_id: str,
+        key_id: str | None = None,
     ) -> str:
         """Decrypt extracted document text in memory, verifying GCM tag and AAD."""
         try:
@@ -271,9 +411,10 @@ class EncryptedFileStorage:
         if len(nonce) != NONCE_BYTES:
             raise StorageIntegrityError("Invalid extraction nonce length.")
 
+        cipher = self._cipher_for_key_id(key_id)
         aad = _aad_bytes(document_id, matter_id, firm_id, purpose="extracted_text")
         try:
-            plaintext_bytes = self._aesgcm.decrypt(nonce, ciphertext, aad)
+            plaintext_bytes = cipher.decrypt(nonce, ciphertext, aad)
         except InvalidTag as exc:
             raise StorageIntegrityError("Extracted text failed authenticated decryption.") from exc
         return plaintext_bytes.decode("utf-8")
@@ -295,6 +436,7 @@ class EncryptedFileStorage:
         *,
         nonce_b64: str,
         aad: str,
+        key_id: str | None = None,
     ) -> str:
         """Decrypt UTF-8 text, verifying AES-256-GCM tag against the exact AAD binding."""
         try:
@@ -304,11 +446,146 @@ class EncryptedFileStorage:
             raise StorageIntegrityError("Invalid encrypted payload metadata.") from exc
         if len(nonce) != NONCE_BYTES:
             raise StorageIntegrityError("Invalid encrypted payload nonce length.")
+        cipher = self._cipher_for_key_id(key_id)
         try:
-            plaintext_bytes = self._aesgcm.decrypt(nonce, ciphertext, aad.encode("utf-8"))
+            plaintext_bytes = cipher.decrypt(nonce, ciphertext, aad.encode("utf-8"))
         except InvalidTag as exc:
             raise StorageIntegrityError("Encrypted payload failed authenticated decryption.") from exc
         return plaintext_bytes.decode("utf-8")
+
+    def reencrypt_scoped_text(
+        self,
+        ciphertext_b64: str,
+        *,
+        nonce_b64: str,
+        source_key_id: str,
+        aad: str,
+    ) -> EncryptedTextPayload:
+        """Re-encrypt scoped text from `source_key_id` to active `self.key_id` with verification.
+
+        Idempotent: if `source_key_id == self.key_id`, still authenticates and returns
+        the existing payload without rotating unnecessarily.
+        """
+        plaintext = self.decrypt_scoped_text(
+            ciphertext_b64,
+            nonce_b64=nonce_b64,
+            aad=aad,
+            key_id=source_key_id,
+        )
+        if source_key_id == self.key_id:
+            return EncryptedTextPayload(
+                ciphertext_b64=ciphertext_b64,
+                nonce_b64=nonce_b64,
+                key_id=self.key_id,
+                algorithm=ALGORITHM,
+            )
+        reencrypted = self.encrypt_scoped_text(plaintext, aad=aad)
+        verified = self.decrypt_scoped_text(
+            reencrypted.ciphertext_b64,
+            nonce_b64=reencrypted.nonce_b64,
+            aad=aad,
+            key_id=self.key_id,
+        )
+        if verified != plaintext:
+            raise StorageIntegrityError("Re-encrypted payload failed round-trip verification.")
+        return reencrypted
+
+    def reencrypt_blob_file(
+        self,
+        storage_key: str,
+        *,
+        nonce_b64: str,
+        source_key_id: str,
+        document_id: str,
+        matter_id: str,
+        firm_id: str,
+        expected_sha256: str | None = None,
+    ) -> StoredObjectMetadata:
+        """Atomically re-encrypt a stored blob to `self.key_id` without risking original data.
+
+        Acquires shared `blob_mutation_lock` so rotation cannot race with an active backup window.
+        """
+        with blob_mutation_lock(self.root_dir, exclusive=False):
+            return self._reencrypt_blob_file_locked(
+                storage_key,
+                nonce_b64=nonce_b64,
+                source_key_id=source_key_id,
+                document_id=document_id,
+                matter_id=matter_id,
+                firm_id=firm_id,
+                expected_sha256=expected_sha256,
+            )
+
+    def _reencrypt_blob_file_locked(
+        self,
+        storage_key: str,
+        *,
+        nonce_b64: str,
+        source_key_id: str,
+        document_id: str,
+        matter_id: str,
+        firm_id: str,
+        expected_sha256: str | None = None,
+    ) -> StoredObjectMetadata:
+        plaintext = self.get_bytes(
+            storage_key,
+            nonce_b64=nonce_b64,
+            document_id=document_id,
+            matter_id=matter_id,
+            firm_id=firm_id,
+            expected_sha256=expected_sha256,
+            key_id=source_key_id,
+        )
+        sha256_hex = hashlib.sha256(plaintext).hexdigest()
+        if source_key_id == self.key_id:
+            return StoredObjectMetadata(
+                storage_key=storage_key,
+                algorithm=ALGORITHM,
+                key_id=self.key_id,
+                nonce_b64=nonce_b64,
+                size_bytes=len(plaintext),
+                sha256_checksum=sha256_hex,
+            )
+
+        aad = _aad_bytes(document_id, matter_id, firm_id)
+        new_nonce = secrets.token_bytes(NONCE_BYTES)
+        new_ciphertext = self._aesgcm.encrypt(new_nonce, plaintext, aad)
+
+        # Verify round-trip decryption in memory before writing or replacing anything.
+        if self._aesgcm.decrypt(new_nonce, new_ciphertext, aad) != plaintext:
+            raise StorageIntegrityError("Re-encrypted blob failed round-trip verification.")
+
+        target_path = self._safe_path(storage_key)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=str(self.root_dir),
+                prefix=".rot_",
+                suffix=".enc",
+                delete=False,
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+                tmp.write(new_ciphertext)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(str(tmp_path), str(target_path))
+            try:
+                os.chmod(target_path, 0o600)
+            except OSError:
+                pass
+            tmp_path = None
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
+        return StoredObjectMetadata(
+            storage_key=storage_key,
+            algorithm=ALGORITHM,
+            key_id=self.key_id,
+            nonce_b64=base64.b64encode(new_nonce).decode("ascii"),
+            size_bytes=len(plaintext),
+            sha256_checksum=sha256_hex,
+        )
 
 
 def main() -> None:

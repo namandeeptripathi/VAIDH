@@ -212,6 +212,7 @@ def decrypt_revision_content(
             revision.matter_id,
             revision.firm_id,
         ),
+        key_id=revision.content_key_id,
     )
     actual_sha = compute_content_sha256(plaintext)
     if actual_sha != revision.content_sha256:
@@ -229,6 +230,7 @@ def decrypt_comment_body(storage: EncryptedFileStorage, comment: DocumentComment
             comment.matter_id,
             comment.firm_id,
         ),
+        key_id=comment.body_key_id,
     )
 
 
@@ -244,6 +246,7 @@ def decrypt_reference_note(storage: EncryptedFileStorage, ref: DocumentReference
             ref.matter_id,
             ref.firm_id,
         ),
+        key_id=ref.note_key_id,
     )
 
 

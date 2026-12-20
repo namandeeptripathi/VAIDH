@@ -139,3 +139,35 @@ def test_nested_folders_rename_move_cycle_and_cross_matter_denial(client: TestCl
     )
     assert client.delete(f"/api/v1/folders/{f_child['id']}").status_code == 200
     assert client.delete(f"/api/v1/folders/{f_parent['id']}").status_code == 200
+
+
+def test_search_sets_truncated_flag_when_caps_exceeded(client: TestClient) -> None:
+    from unittest.mock import patch
+
+    login_as(client, "maya@mehtarao.example")
+    pdf_bytes = SAMPLE_PDF.read_bytes()
+    for i in range(2):
+        up = client.post(
+            "/api/v1/matters/A-ACQ-001/documents",
+            files={"file": (f"cap_test_{i}.pdf", pdf_bytes, "application/pdf")},
+        )
+        assert up.status_code == 201, up.text
+
+    # Uncapped search reports truncated=False and returns both matches.
+    normal = client.get("/api/v1/matters/A-ACQ-001/search?q=cap_test")
+    assert normal.status_code == 200
+    body = normal.json()
+    assert body["truncated"] is False
+    assert len(body["results"]) == 2
+
+    # Result cap triggers truncated=True explicitly.
+    with patch("app.api.documents.MAX_SEARCH_RESULTS", 1):
+        capped_results = client.get("/api/v1/matters/A-ACQ-001/search?q=cap_test").json()
+    assert capped_results["truncated"] is True
+    assert len(capped_results["results"]) == 1
+
+    # Scan cap triggers truncated=True explicitly.
+    with patch("app.api.documents.MAX_SEARCH_DOCUMENTS_SCANNED", 1):
+        capped_scan = client.get("/api/v1/matters/A-ACQ-001/search?q=cap_test").json()
+    assert capped_scan["truncated"] is True
+    assert len(capped_scan["results"]) == 1

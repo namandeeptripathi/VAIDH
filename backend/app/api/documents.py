@@ -35,7 +35,13 @@ from app.security.audit import record_audit_event
 from app.security.auth import get_current_user
 from app.security.authorization import AuthorizationService, MatterAction
 from app.services.extraction import extract_docx_preview_blocks, extract_text_from_bytes
-from app.services.storage import EncryptedFileStorage, StorageError, StorageIntegrityError
+from app.services.storage import (
+    EncryptedFileStorage,
+    StorageBusyError,
+    StorageError,
+    StorageIntegrityError,
+    blob_mutation_lock,
+)
 from app.services.validation import FileValidationError, normalize_filename, validate_upload_bytes
 from app.services.workspace import (
     build_breadcrumbs,
@@ -325,75 +331,118 @@ async def upload_document(
     extraction = extract_text_from_bytes(raw_bytes, validated.detected_file_type)
     doc_id = str(uuid.uuid4())
 
-    try:
-        stored = storage.put_bytes(
-            raw_bytes,
-            document_id=doc_id,
-            matter_id=matter_id,
-            firm_id=ctx.matter.firm_id,
-        )
-        enc_text = (
-            storage.encrypt_text(
-                extraction.text,
-                document_id=doc_id,
-                matter_id=matter_id,
-                firm_id=ctx.matter.firm_id,
+    stored = None
+    commit_attempted = False
+    committed = False
+
+    def _safe_cleanup_uncommitted_blob() -> None:
+        if stored is None or committed:
+            return
+        if commit_attempted:
+            try:
+                existing = db.get(Document, doc_id)
+            except Exception:
+                # Commit outcome is ambiguous — keep the blob rather than risking data loss.
+                logger.warning(
+                    "Skipping blob cleanup after ambiguous commit outcome for document_id=%s",
+                    doc_id,
+                )
+                return
+            if existing is not None:
+                logger.warning(
+                    "Skipping blob cleanup because committed row exists for document_id=%s",
+                    doc_id,
+                )
+                return
+        try:
+            storage.delete(stored.storage_key)
+        except Exception:
+            # Never mask the original upload exception.
+            logger.warning(
+                "Unable to delete uncommitted blob for document_id=%s",
+                doc_id,
             )
-            if extraction.status == "indexed" and extraction.text
-            else None
-        )
+
+    try:
+        with blob_mutation_lock(storage.root_dir, exclusive=False):
+            try:
+                stored = storage.put_bytes(
+                    raw_bytes,
+                    document_id=doc_id,
+                    matter_id=matter_id,
+                    firm_id=ctx.matter.firm_id,
+                )
+                enc_text = (
+                    storage.encrypt_text(
+                        extraction.text,
+                        document_id=doc_id,
+                        matter_id=matter_id,
+                        firm_id=ctx.matter.firm_id,
+                    )
+                    if extraction.status == "indexed" and extraction.text
+                    else None
+                )
+                doc = Document(
+                    id=doc_id,
+                    firm_id=ctx.matter.firm_id,
+                    matter_id=matter_id,
+                    folder_id=folder_id,
+                    original_filename=validated.normalized_filename,
+                    display_name=display_name,
+                    storage_key=stored.storage_key,
+                    declared_mime_type=file.content_type,
+                    detected_mime_type=validated.detected_mime_type,
+                    detected_file_type=validated.detected_file_type,
+                    size_bytes=stored.size_bytes,
+                    sha256_checksum=stored.sha256_checksum,
+                    encryption_algorithm=stored.algorithm,
+                    encryption_key_id=stored.key_id,
+                    encryption_nonce_b64=stored.nonce_b64,
+                    status="active",
+                    extraction_status=extraction.status,
+                    extracted_text_ciphertext_b64=enc_text.ciphertext_b64 if enc_text else None,
+                    extracted_text_nonce_b64=enc_text.nonce_b64 if enc_text else None,
+                    extracted_text_key_id=enc_text.key_id if enc_text else None,
+                    extraction_error=extraction.error_code,
+                    uploaded_by=user.id,
+                )
+                db.add(doc)
+                record_audit_event(
+                    db,
+                    actor_user_id=user.id,
+                    firm_id=ctx.matter.firm_id,
+                    matter_id=matter_id,
+                    action="document.uploaded",
+                    target_type="document",
+                    target_id=doc.id,
+                    outcome="succeeded",
+                    metadata={
+                        "file_type": doc.detected_file_type,
+                        "size_bytes": doc.size_bytes,
+                    },
+                )
+                commit_attempted = True
+                db.commit()
+                committed = True
+                db.refresh(doc)
+            except Exception:
+                if not committed:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+                _safe_cleanup_uncommitted_blob()
+                raise
+    except StorageBusyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Storage is temporarily quiesced for backup. Please retry.",
+        ) from exc
     except StorageError as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Unable to persist encrypted document.",
         ) from exc
-
-    try:
-        doc = Document(
-            id=doc_id,
-            firm_id=ctx.matter.firm_id,
-            matter_id=matter_id,
-            folder_id=folder_id,
-            original_filename=validated.normalized_filename,
-            display_name=display_name,
-            storage_key=stored.storage_key,
-            declared_mime_type=file.content_type,
-            detected_mime_type=validated.detected_mime_type,
-            detected_file_type=validated.detected_file_type,
-            size_bytes=stored.size_bytes,
-            sha256_checksum=stored.sha256_checksum,
-            encryption_algorithm=stored.algorithm,
-            encryption_key_id=stored.key_id,
-            encryption_nonce_b64=stored.nonce_b64,
-            status="active",
-            extraction_status=extraction.status,
-            extracted_text_ciphertext_b64=enc_text.ciphertext_b64 if enc_text else None,
-            extracted_text_nonce_b64=enc_text.nonce_b64 if enc_text else None,
-            extracted_text_key_id=enc_text.key_id if enc_text else None,
-            extraction_error=extraction.error_code,
-            uploaded_by=user.id,
-        )
-        db.add(doc)
-        record_audit_event(
-            db,
-            actor_user_id=user.id,
-            firm_id=ctx.matter.firm_id,
-            matter_id=matter_id,
-            action="document.uploaded",
-            target_type="document",
-            target_id=doc.id,
-            outcome="succeeded",
-            metadata={
-                "file_type": doc.detected_file_type,
-                "size_bytes": doc.size_bytes,
-            },
-        )
-        db.commit()
-        db.refresh(doc)
-    except Exception:
-        db.rollback()
-        storage.delete(stored.storage_key)
-        raise
 
     return _to_document_item(doc)
 
@@ -480,6 +529,7 @@ def preview_document(
             matter_id=doc.matter_id,
             firm_id=doc.firm_id,
             expected_sha256=doc.sha256_checksum,
+            key_id=doc.encryption_key_id,
         )
     except (StorageIntegrityError, StorageError) as exc:
         raise HTTPException(
@@ -544,6 +594,7 @@ def download_document(
             matter_id=doc.matter_id,
             firm_id=doc.firm_id,
             expected_sha256=doc.sha256_checksum,
+            key_id=doc.encryption_key_id,
         )
     except (StorageIntegrityError, StorageError) as exc:
         raise HTTPException(
@@ -578,6 +629,10 @@ def download_document(
 # --- Authorized Server-Side Search ---
 
 
+MAX_SEARCH_DOCUMENTS_SCANNED = 500
+MAX_SEARCH_RESULTS = 100
+
+
 def _execute_authorized_search(
     db: Session,
     storage: EncryptedFileStorage,
@@ -588,21 +643,32 @@ def _execute_authorized_search(
     """Search strictly within authorized matters, decrypting extracted text in memory only."""
     q = query.strip()
     if not authorized_matter_ids or not q:
-        return SearchResponse(query=q, results=[], unindexed_count=0)
+        return SearchResponse(query=q, results=[], unindexed_count=0, truncated=False)
 
-    # Fetch ONLY documents inside matters the caller is currently authorized to access.
+    # Fetch ONLY documents inside matters the caller is currently authorized to access,
+    # capped to MAX_SEARCH_DOCUMENTS_SCANNED + 1 so truncation is detected explicitly.
     stmt = (
         select(Document, Matter.name)
         .join(Matter, Matter.id == Document.matter_id)
         .where(Document.matter_id.in_(authorized_matter_ids))
         .order_by(Matter.name, func.lower(Document.display_name))
+        .limit(MAX_SEARCH_DOCUMENTS_SCANNED + 1)
     )
+
+    rows = db.execute(stmt).all()
+    truncated = len(rows) > MAX_SEARCH_DOCUMENTS_SCANNED
+    if truncated:
+        rows = rows[:MAX_SEARCH_DOCUMENTS_SCANNED]
 
     unindexed_count = 0
     results: list[SearchResultItem] = []
     q_lower = q.lower()
 
-    for doc, matter_name in db.execute(stmt).all():
+    for doc, matter_name in rows:
+        if len(results) >= MAX_SEARCH_RESULTS:
+            truncated = True
+            break
+
         in_name = q_lower in doc.display_name.lower() or q_lower in doc.original_filename.lower()
         in_content = False
         snippet: str | None = None
@@ -617,6 +683,7 @@ def _execute_authorized_search(
                     document_id=doc.id,
                     matter_id=doc.matter_id,
                     firm_id=doc.firm_id,
+                    key_id=doc.extracted_text_key_id,
                 )
             except (StorageIntegrityError, StorageError):
                 # Never leak plaintext, keys, or ciphertext; log only non-sensitive ID.
@@ -650,7 +717,12 @@ def _execute_authorized_search(
                 snippet=snippet,
             )
         )
-    return SearchResponse(query=q, results=results, unindexed_count=unindexed_count)
+    return SearchResponse(
+        query=q,
+        results=results,
+        unindexed_count=unindexed_count,
+        truncated=truncated,
+    )
 
 
 @router.get("/matters/{matter_id}/search", response_model=SearchResponse)
