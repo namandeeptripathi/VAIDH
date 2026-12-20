@@ -16,8 +16,16 @@ from app.config import get_settings
 from app.db import Base, get_db
 from app.main import create_app
 import app.models  # noqa: F401
+from app.security.rate_limit import get_rate_limiter
 from app.seed import seed_database
 from app.services.storage import EncryptedFileStorage
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limiter() -> Generator[None, None, None]:
+    get_rate_limiter().clear()
+    yield
+    get_rate_limiter().clear()
 
 
 @pytest.fixture()

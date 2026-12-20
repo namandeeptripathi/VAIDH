@@ -6,7 +6,7 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
-from app.config import get_settings
+from app.config import ProductionConfigurationError, get_settings
 
 
 class Base(DeclarativeBase):
@@ -22,12 +22,34 @@ def _configure_sqlite_pragmas(dbapi_connection, _connection_record) -> None:
 
 
 def create_db_engine(database_url: str | None = None) -> Engine:
-    url = database_url or get_settings().database_url
-    connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
-    eng = create_engine(url, connect_args=connect_args, future=True)
-    if url.startswith("sqlite"):
+    settings = get_settings()
+    url = database_url or settings.database_url
+    url_lower = url.strip().lower()
+    if settings.env == "production" and url_lower.startswith("sqlite"):
+        raise ProductionConfigurationError(
+            "SQLite is not allowed when VAIDH_ENV=production. Configure VAIDH_DATABASE_URL "
+            "with a production database (e.g. PostgreSQL)."
+        )
+    if url_lower.startswith("sqlite"):
+        eng = create_engine(
+            url,
+            connect_args={"check_same_thread": False},
+            future=True,
+        )
         event.listen(eng, "connect", _configure_sqlite_pragmas)
-    return eng
+        return eng
+
+    connect_args = {"connect_timeout": 10} if url_lower.startswith("postgresql") else {}
+    return create_engine(
+        url,
+        connect_args=connect_args,
+        pool_pre_ping=True,
+        pool_size=5,
+        max_overflow=10,
+        pool_recycle=1800,
+        pool_timeout=30,
+        future=True,
+    )
 
 
 engine = create_db_engine()

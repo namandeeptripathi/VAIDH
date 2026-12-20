@@ -91,6 +91,7 @@ class SearchResponse(BaseModel):
     query: str
     results: list[SearchResultItem]
     unindexed_count: int
+    truncated: bool = False
 
 
 class DocxPreviewResponse(BaseModel):

@@ -26,7 +26,7 @@ from pathlib import Path
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from app.config import get_settings
+from app.config import ProductionConfigurationError, get_settings
 from app.db import SessionLocal
 from app.models.ai import (
     AIAttempt,
@@ -65,6 +65,10 @@ def load_seed_payload(seed_path: str | Path | None = None) -> dict:
 
 def reset_database(db: Session) -> None:
     """Clear all Milestones 1-6 tables in foreign-key safe order."""
+    if get_settings().env == "production":
+        raise ProductionConfigurationError(
+            "Database reset is disabled when VAIDH_ENV=production."
+        )
     for model in (
         AIFeedback,
         AISuggestion,
@@ -116,8 +120,15 @@ def seed_database(
 ) -> dict[str, int]:
     """Idempotently upsert firms, clients, users, memberships, and matters."""
     settings = get_settings()
+    if settings.env == "production":
+        raise ProductionConfigurationError(
+            "Demo account seeding is disabled when VAIDH_ENV=production."
+        )
+    effective_password = (demo_password if demo_password is not None else settings.demo_password) or ""
+    if not effective_password.strip():
+        raise ValueError("Demo seed password must be non-empty in development/test environments.")
     payload = load_seed_payload(seed_path)
-    pw_hash = hash_password(demo_password or settings.demo_password)
+    pw_hash = hash_password(effective_password)
 
     for firm in payload.get("firms", []):
         obj = db.get(Firm, firm["id"])

@@ -1,21 +1,38 @@
 """VAIDH FastAPI application entrypoint."""
 
+from contextlib import asynccontextmanager
+import logging
+import time
+
 from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api import ai, auth, branching, documents, editor, health, matters
-from app.config import get_settings
+from app.config import get_settings, validate_production_settings
+from app.observability.logging import configure_logging, request_id_var, sanitize_request_id
+from app.observability.metrics import get_metrics
 from app.realtime import ws as realtime_ws
+
+_req_logger = logging.getLogger("vaidh.http")
 
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    validate_production_settings(settings)
+    configure_logging(env=settings.env, log_level=settings.log_level)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        validate_production_settings(get_settings())
+        yield
+
     app = FastAPI(
         title="VAIDH API",
         version="0.7.0",
         description="Legal document collaboration workspace backend (Milestones 1–6, Milestone 7 QA).",
+        lifespan=lifespan,
     )
 
     app.add_middleware(
@@ -23,8 +40,47 @@ def create_app() -> FastAPI:
         allow_origins=[settings.frontend_origin],
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Content-Type", "Accept"],
+        allow_headers=["Content-Type", "Accept", "X-Request-ID"],
+        expose_headers=["X-Request-ID"],
     )
+
+    @app.middleware("http")
+    async def observability_middleware(request, call_next):
+        req_id = sanitize_request_id(request.headers.get("x-request-id"))
+        token = request_id_var.set(req_id)
+        metrics = get_metrics()
+        metrics.inc_active()
+        started = time.perf_counter()
+        status_code = 500
+        try:
+            response = await call_next(request)
+            status_code = response.status_code
+            response.headers["X-Request-ID"] = req_id
+            return response
+        finally:
+            duration_ms = (time.perf_counter() - started) * 1000.0
+            metrics.dec_active()
+            route_obj = request.scope.get("route")
+            route_template = getattr(route_obj, "path", None) or "unmatched"
+            metrics.observe_request(
+                method=request.method,
+                route=route_template,
+                status_code=status_code,
+                duration_ms=duration_ms,
+            )
+            try:
+                _req_logger.info(
+                    "request_completed",
+                    extra={
+                        "method": request.method,
+                        "route": route_template,
+                        "status_code": status_code,
+                        "duration_ms": round(duration_ms, 2),
+                    },
+                )
+            except Exception:
+                pass
+            request_id_var.reset(token)
 
     def _is_ai_path(request) -> bool:
         path = getattr(getattr(request, "url", None), "path", "") or ""
@@ -35,7 +91,10 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(HTTPException)
     async def http_exception_handler(request, exc: HTTPException) -> JSONResponse:
-        headers = _error_headers(request)
+        headers = dict(_error_headers(request) or {})
+        if exc.headers:
+            headers.update(exc.headers)
+        response_headers = headers or None
         if isinstance(exc.detail, dict):
             error_body = {
                 "code": str(exc.detail.get("code", f"http_{exc.status_code}")),
@@ -47,7 +106,7 @@ def create_app() -> FastAPI:
             return JSONResponse(
                 status_code=exc.status_code,
                 content={"error": error_body},
-                headers=headers,
+                headers=response_headers,
             )
         return JSONResponse(
             status_code=exc.status_code,
@@ -57,7 +116,7 @@ def create_app() -> FastAPI:
                     "message": str(exc.detail),
                 }
             },
-            headers=headers,
+            headers=response_headers,
         )
 
     @app.exception_handler(RequestValidationError)

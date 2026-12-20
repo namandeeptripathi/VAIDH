@@ -27,3 +27,17 @@ class LoginResponse(BaseModel):
 
 class LogoutResponse(BaseModel):
     status: str
+
+
+class PasswordResetRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=255)
+
+
+class PasswordResetConfirmRequest(BaseModel):
+    token: str = Field(min_length=16, max_length=255)
+    new_password: str = Field(min_length=12, max_length=255)
+
+
+class PasswordResetResponse(BaseModel):
+    status: str
+    message: str

@@ -97,6 +97,30 @@ def upgrade() -> None:
             END;
             """
         )
+    elif bind.dialect.name == "postgresql":
+        bind.exec_driver_sql(
+            """
+            CREATE OR REPLACE FUNCTION vaidh_prevent_document_revisions_update()
+            RETURNS trigger
+            LANGUAGE plpgsql
+            AS $$
+            BEGIN
+                RAISE EXCEPTION 'document_revisions rows are immutable';
+            END;
+            $$;
+            """
+        )
+        bind.exec_driver_sql(
+            "DROP TRIGGER IF EXISTS trg_document_revisions_immutable ON document_revisions;"
+        )
+        bind.exec_driver_sql(
+            """
+            CREATE TRIGGER trg_document_revisions_immutable
+            BEFORE UPDATE ON document_revisions
+            FOR EACH ROW
+            EXECUTE FUNCTION vaidh_prevent_document_revisions_update();
+            """
+        )
 
     op.create_table(
         "document_comments",
@@ -178,6 +202,13 @@ def downgrade() -> None:
     bind = op.get_bind()
     if bind.dialect.name == "sqlite":
         bind.exec_driver_sql("DROP TRIGGER IF EXISTS trg_document_revisions_immutable;")
+    elif bind.dialect.name == "postgresql":
+        bind.exec_driver_sql(
+            "DROP TRIGGER IF EXISTS trg_document_revisions_immutable ON document_revisions;"
+        )
+        bind.exec_driver_sql(
+            "DROP FUNCTION IF EXISTS vaidh_prevent_document_revisions_update();"
+        )
     op.drop_table("document_references")
     op.drop_table("document_comments")
     op.drop_table("document_revisions")

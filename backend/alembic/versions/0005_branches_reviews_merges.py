@@ -96,6 +96,30 @@ def upgrade() -> None:
             END;
             """
         )
+    elif bind.dialect.name == "postgresql":
+        bind.exec_driver_sql(
+            """
+            CREATE OR REPLACE FUNCTION vaidh_prevent_document_revisions_update()
+            RETURNS trigger
+            LANGUAGE plpgsql
+            AS $$
+            BEGIN
+                RAISE EXCEPTION 'document_revisions rows are immutable';
+            END;
+            $$;
+            """
+        )
+        bind.exec_driver_sql(
+            "DROP TRIGGER IF EXISTS trg_document_revisions_immutable ON document_revisions;"
+        )
+        bind.exec_driver_sql(
+            """
+            CREATE TRIGGER trg_document_revisions_immutable
+            BEFORE UPDATE ON document_revisions
+            FOR EACH ROW
+            EXECUTE FUNCTION vaidh_prevent_document_revisions_update();
+            """
+        )
 
     # 3. Backfill default `main` branch for any existing editable documents.
     docs_table = sa.table(
@@ -408,6 +432,53 @@ def upgrade() -> None:
             END;
             """
         )
+    elif bind.dialect.name == "postgresql":
+        bind.exec_driver_sql(
+            """
+            CREATE OR REPLACE FUNCTION vaidh_prevent_review_approvals_update()
+            RETURNS trigger
+            LANGUAGE plpgsql
+            AS $$
+            BEGIN
+                RAISE EXCEPTION 'review_approvals rows are immutable';
+            END;
+            $$;
+            """
+        )
+        bind.exec_driver_sql(
+            "DROP TRIGGER IF EXISTS trg_review_approvals_immutable ON review_approvals;"
+        )
+        bind.exec_driver_sql(
+            """
+            CREATE TRIGGER trg_review_approvals_immutable
+            BEFORE UPDATE ON review_approvals
+            FOR EACH ROW
+            EXECUTE FUNCTION vaidh_prevent_review_approvals_update();
+            """
+        )
+        bind.exec_driver_sql(
+            """
+            CREATE OR REPLACE FUNCTION vaidh_prevent_merge_records_update()
+            RETURNS trigger
+            LANGUAGE plpgsql
+            AS $$
+            BEGIN
+                RAISE EXCEPTION 'merge_records rows are immutable';
+            END;
+            $$;
+            """
+        )
+        bind.exec_driver_sql(
+            "DROP TRIGGER IF EXISTS trg_merge_records_immutable ON merge_records;"
+        )
+        bind.exec_driver_sql(
+            """
+            CREATE TRIGGER trg_merge_records_immutable
+            BEFORE UPDATE ON merge_records
+            FOR EACH ROW
+            EXECUTE FUNCTION vaidh_prevent_merge_records_update();
+            """
+        )
 
 
 def downgrade() -> None:
@@ -415,6 +486,11 @@ def downgrade() -> None:
     if bind.dialect.name == "sqlite":
         bind.exec_driver_sql("DROP TRIGGER IF EXISTS trg_merge_records_immutable;")
         bind.exec_driver_sql("DROP TRIGGER IF EXISTS trg_review_approvals_immutable;")
+    elif bind.dialect.name == "postgresql":
+        bind.exec_driver_sql("DROP TRIGGER IF EXISTS trg_merge_records_immutable ON merge_records;")
+        bind.exec_driver_sql("DROP FUNCTION IF EXISTS vaidh_prevent_merge_records_update();")
+        bind.exec_driver_sql("DROP TRIGGER IF EXISTS trg_review_approvals_immutable ON review_approvals;")
+        bind.exec_driver_sql("DROP FUNCTION IF EXISTS vaidh_prevent_review_approvals_update();")
     op.drop_table("merge_records")
     op.drop_table("review_approvals")
     op.drop_table("review_comments")
@@ -433,6 +509,30 @@ def downgrade() -> None:
             BEGIN
                 SELECT RAISE(ABORT, 'document_revisions rows are immutable');
             END;
+            """
+        )
+    elif bind.dialect.name == "postgresql":
+        bind.exec_driver_sql(
+            """
+            CREATE OR REPLACE FUNCTION vaidh_prevent_document_revisions_update()
+            RETURNS trigger
+            LANGUAGE plpgsql
+            AS $$
+            BEGIN
+                RAISE EXCEPTION 'document_revisions rows are immutable';
+            END;
+            $$;
+            """
+        )
+        bind.exec_driver_sql(
+            "DROP TRIGGER IF EXISTS trg_document_revisions_immutable ON document_revisions;"
+        )
+        bind.exec_driver_sql(
+            """
+            CREATE TRIGGER trg_document_revisions_immutable
+            BEFORE UPDATE ON document_revisions
+            FOR EACH ROW
+            EXECUTE FUNCTION vaidh_prevent_document_revisions_update();
             """
         )
     op.drop_table("document_branches")

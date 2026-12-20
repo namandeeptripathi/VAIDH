@@ -52,6 +52,53 @@ def upgrade() -> None:
             END;
             """
         )
+    elif bind.dialect.name == "postgresql":
+        bind.exec_driver_sql(
+            """
+            CREATE OR REPLACE FUNCTION vaidh_prevent_review_approvals_update()
+            RETURNS trigger
+            LANGUAGE plpgsql
+            AS $$
+            BEGIN
+                RAISE EXCEPTION 'review_approvals rows are immutable';
+            END;
+            $$;
+            """
+        )
+        bind.exec_driver_sql(
+            "DROP TRIGGER IF EXISTS trg_review_approvals_immutable ON review_approvals;"
+        )
+        bind.exec_driver_sql(
+            """
+            CREATE TRIGGER trg_review_approvals_immutable
+            BEFORE UPDATE ON review_approvals
+            FOR EACH ROW
+            EXECUTE FUNCTION vaidh_prevent_review_approvals_update();
+            """
+        )
+        bind.exec_driver_sql(
+            """
+            CREATE OR REPLACE FUNCTION vaidh_prevent_merge_records_update()
+            RETURNS trigger
+            LANGUAGE plpgsql
+            AS $$
+            BEGIN
+                RAISE EXCEPTION 'merge_records rows are immutable';
+            END;
+            $$;
+            """
+        )
+        bind.exec_driver_sql(
+            "DROP TRIGGER IF EXISTS trg_merge_records_immutable ON merge_records;"
+        )
+        bind.exec_driver_sql(
+            """
+            CREATE TRIGGER trg_merge_records_immutable
+            BEFORE UPDATE ON merge_records
+            FOR EACH ROW
+            EXECUTE FUNCTION vaidh_prevent_merge_records_update();
+            """
+        )
 
 
 def downgrade() -> None:
@@ -81,5 +128,52 @@ def downgrade() -> None:
             BEGIN
                 SELECT RAISE(ABORT, 'merge_records rows are immutable');
             END;
+            """
+        )
+    elif bind.dialect.name == "postgresql":
+        bind.exec_driver_sql(
+            """
+            CREATE OR REPLACE FUNCTION vaidh_prevent_review_approvals_update()
+            RETURNS trigger
+            LANGUAGE plpgsql
+            AS $$
+            BEGIN
+                RAISE EXCEPTION 'review_approvals rows are immutable';
+            END;
+            $$;
+            """
+        )
+        bind.exec_driver_sql(
+            "DROP TRIGGER IF EXISTS trg_review_approvals_immutable ON review_approvals;"
+        )
+        bind.exec_driver_sql(
+            """
+            CREATE TRIGGER trg_review_approvals_immutable
+            BEFORE UPDATE ON review_approvals
+            FOR EACH ROW
+            EXECUTE FUNCTION vaidh_prevent_review_approvals_update();
+            """
+        )
+        bind.exec_driver_sql(
+            """
+            CREATE OR REPLACE FUNCTION vaidh_prevent_merge_records_update()
+            RETURNS trigger
+            LANGUAGE plpgsql
+            AS $$
+            BEGIN
+                RAISE EXCEPTION 'merge_records rows are immutable';
+            END;
+            $$;
+            """
+        )
+        bind.exec_driver_sql(
+            "DROP TRIGGER IF EXISTS trg_merge_records_immutable ON merge_records;"
+        )
+        bind.exec_driver_sql(
+            """
+            CREATE TRIGGER trg_merge_records_immutable
+            BEFORE UPDATE ON merge_records
+            FOR EACH ROW
+            EXECUTE FUNCTION vaidh_prevent_merge_records_update();
             """
         )
