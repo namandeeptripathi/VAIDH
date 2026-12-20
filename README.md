@@ -2,7 +2,7 @@
 
 VAIDH is a multi-firm legal document collaboration workspace built for the **Exploration Lab, IIT Kanpur Full Stack Developer Intern** assignment.
 
-> **Current Status:** **Milestones 1–7 Complete; Milestone 8 Documentation & Submission Package Ready.** No generative LLM, Redis, Kafka, cloud storage, or paid external APIs are required to run or evaluate VAIDH locally.
+> **Current Status:** **Milestones 1–8 Complete, with Subsequent Engineering Hardening.** Core documentation and the Milestone 8 evaluator snapshot (`submission/`) are complete; subsequent work added PostgreSQL 17 integration and backup/restore tests, single-use password reset tokens (`0009`), single-process auth rate limiting, observability/metrics/health probes, reference Docker/Compose/Nginx configs, the Tiptap structured editor, and Playwright E2E tests. No generative LLM, Redis, Kafka, cloud storage, or paid external APIs are required to run or evaluate VAIDH locally. *(Live staging/production deployment has not yet been executed.)*
 
 ---
 
@@ -46,20 +46,23 @@ VAIDH is designed for law firms and legal review teams managing confidential mat
 | --- | --- |
 | **Frontend** | Next.js 15 (App Router), React 19, TypeScript 5.7 |
 | **Backend** | Python 3.11+ (tested on 3.12), FastAPI, SQLAlchemy 2.x, Pydantic v2, Alembic |
-| **Database** | SQLite (local dev; `PRAGMA foreign_keys = ON`, WAL mode, `busy_timeout = 5000`) |
-| **Security** | Argon2id (`argon2-cffi`), SHA-256 hashed opaque session tokens (`HttpOnly` + `SameSite=Lax`), AES-256-GCM (`cryptography`) with purpose-bound AAD |
+| **Database** | SQLite (local dev; `PRAGMA foreign_keys = ON`, WAL mode, `busy_timeout = 5000`); PostgreSQL 17 supported & tested for deployment |
+| **Security** | Argon2id (`argon2-cffi`), SHA-256 hashed opaque session tokens (`HttpOnly` + `SameSite=Lax`), single-use hashed password reset tokens, in-memory rate limiting, AES-256-GCM (`cryptography`) with purpose-bound AAD & multi-key ring support |
 | **Document Parsing** | `pypdf` (PDF), `python-docx` (DOCX) |
-| **Testing** | `pytest` + `httpx` / FastAPI `TestClient` (backend); Node `--experimental-strip-types --test` (frontend) |
+| **Observability** | Structured logging with `X-Request-ID` correlation, `/api/v1/health/live`, `/api/v1/health/ready`, and internal-only `/api/v1/metrics` |
+| **Deployment** | Reference `backend/Dockerfile`, `frontend/Dockerfile`, `docker-compose.prod.yml`, and `deploy/nginx/vaidh.conf` (not yet verified on a live staging server) |
+| **Testing** | `pytest` + `httpx` / FastAPI `TestClient` (backend, SQLite & PostgreSQL integration); Node `--experimental-strip-types --test` & Playwright E2E (frontend) |
 
 ---
 
 ## 5. Architecture Overview
 
 - `frontend/` — Next.js App Router UI with typed API client (`credentials: "include"`, `cache: "no-store"`), WebSocket hook, and in-memory offline buffer.
-- `backend/` — FastAPI REST + WebSocket API (`/api/v1`), centralized `AuthorizationService`, SQLAlchemy ORM models, Alembic migrations (`0001`–`0008`), repeatable seed/import CLIs, deterministic local AI service, and pytest suite.
+- `backend/` — FastAPI REST + WebSocket API (`/api/v1`), centralized `AuthorizationService`, SQLAlchemy ORM models, Alembic migrations (`0001`–`0009`), repeatable seed/import CLIs, deterministic local AI service, observability & backup utilities, Docker build, and pytest suite.
+- `deploy/` & `docker-compose.prod.yml` — Reference single-host production-oriented Compose topology and Nginx reverse-proxy config with TLS termination and edge rate limiting.
 - `sample_data/` — Authoritative assignment `seed_data.json`, `ai_cases.json`, `source_manifest.json`, and 9 source documents under `sample_data/sources/`.
-- `docs/` — Canonical technical, security, setup, walkthrough, and ADR documentation.
-- `submission/` — Clean evaluator-facing documentation package mirroring canonical docs plus `SUBMISSION_CHECKLIST.md`.
+- `docs/` — Canonical technical, security, setup, walkthrough, deployment, operations runbook, and ADR documentation.
+- `submission/` — Preserved Milestone 8 evaluator-facing documentation snapshot plus `SUBMISSION_CHECKLIST.md` (not auto-synchronized with post-M8 additions).
 - `scripts/` — Helper script (`reset_db.sh`).
 
 See [docs/ARCHITECTURE_OVERVIEW.md](docs/ARCHITECTURE_OVERVIEW.md) for architecture diagrams and end-to-end data flows.
@@ -127,15 +130,20 @@ All local demo accounts use the password set in `VAIDH_DEMO_PASSWORD` (`.env.exa
 ## 8. Testing & Verification
 
 ```bash
-# Backend automated test suite (104 tests passing in M7 closure baseline)
+# Backend automated test suite (SQLite: 171 passed, 7 PG-only skipped)
 cd backend && .venv/bin/pytest -v
 
-# Frontend unit tests (16 tests), typecheck, and production build
+# Optional real PostgreSQL 17 integration & backup/restore tests (requires disposable DB)
+# VAIDH_TEST_POSTGRES_URL="postgresql+psycopg://vaidh_test@localhost:55432/vaidh_pg_test" \
+#   .venv/bin/pytest tests/test_postgres_integration.py tests/test_backup_recovery.py -v
+
+# Frontend unit tests (69 tests), typecheck, and production build
 # Note: stop `npm run dev` before running `npm run build`
 cd frontend
 npm test
 npm run typecheck
 npm run build
+# Optional Playwright E2E suite: npm run test:e2e
 ```
 
 Health check: `GET http://localhost:8000/api/v1/health`
@@ -161,8 +169,8 @@ Detailed security posture: [docs/SECURITY_AND_ENGINEERING.md](docs/SECURITY_AND_
 - **Single-process in-memory `RealtimeHub`:** Does not synchronize across multiple backend worker processes without an external broker.
 - **Tab-lifetime offline buffer:** Pending edits live strictly in memory (zero browser storage) and do not survive tab closure or browser crash.
 - **SQLite metadata file:** Sensitive text columns and file blobs are AES-256-GCM encrypted, but non-sensitive SQLite metadata (IDs, filenames, firm/matter names, emails, audit metadata) remains plaintext; SQLite itself is not full-database encrypted.
-- **No auth endpoint rate limiting / no TLS termination** in the local dev server.
-- **Verification scope:** All automated backend (`104`), frontend (`16`), typecheck, build, and migration checks pass; automated browser-level E2E and multi-threaded lock stress tests have not been executed.
+- **In-process rate limiting & local dev defaults:** Auth rate limiting uses a single-process sliding window (`SlidingWindowRateLimiter`); TLS termination is handled by the reverse proxy (e.g. `deploy/nginx/vaidh.conf`), not by Uvicorn directly.
+- **Deployment verification scope:** Automated backend (171 SQLite + 7 PostgreSQL 17), frontend (69 unit), typecheck, build, and `pip-audit`/`npm audit` checks pass locally; container image builds, `nginx -t`, and live staging verification still require a Docker/staging environment (see [docs/PRODUCTION_DEPLOYMENT.md](docs/PRODUCTION_DEPLOYMENT.md) and [docs/OPERATIONS_RUNBOOK.md](docs/OPERATIONS_RUNBOOK.md)).
 
 Full trade-off breakdown: [docs/TECHNICAL_DECISIONS_AND_LIMITATIONS.md](docs/TECHNICAL_DECISIONS_AND_LIMITATIONS.md).
 
@@ -186,10 +194,10 @@ Full trade-off breakdown: [docs/TECHNICAL_DECISIONS_AND_LIMITATIONS.md](docs/TEC
 ## 12. Future Improvements
 
 - External pub/sub broker (e.g., Redis/PostgreSQL LISTEN-NOTIFY) behind `RealtimeBroker` for multi-worker deployments.
-- Migration from SQLite to PostgreSQL with managed KMS/HSM encryption keys and full-disk/database encryption.
-- Auth endpoint rate limiting, account lockout, and dedicated CSRF token option for cross-site deployments.
+- Managed KMS/HSM encryption keys, full-disk/database encryption, and live staging verification for PostgreSQL 17 deployments (PostgreSQL 17 integration and backup/restore drills are currently tested only against disposable local/CI clusters).
+- Distributed/multi-worker auth rate limiting, account lockout, and dedicated CSRF token option for cross-site deployments (single-process `SlidingWindowRateLimiter` and edge Nginx `limit_req` config are already implemented).
 - Optional pluggable LLM provider implementing `AIServiceProtocol` behind the existing guardrail and human-review layer.
-- Automated Playwright browser E2E suite and parallel concurrency stress tests.
+- Full CI/staging integration for the existing Playwright browser E2E suite (`frontend/e2e/`) plus parallel concurrency stress tests.
 
 ---
 

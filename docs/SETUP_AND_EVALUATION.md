@@ -197,3 +197,34 @@ Expected: single head `0008_ai_intelligence (head)` and `PRAGMA foreign_key_chec
 | Next.js build error or corrupted `.next/` cache | `npm run build` ran while `npm run dev` was still running. | Stop `npm run dev`, delete `frontend/.next`, and re-run `npm run build`. |
 | `npm test` fails on `--experimental-strip-types` | Node.js version older than 20 / without type-stripping support. | Use Node.js 22+ / 26+ (verified on Node `v26.5.0`). |
 | Seeded documents missing after `--reset` | `seed.py --reset` intentionally clears DB rows only and does not re-import source files. | Run `.venv/bin/python -m app.import_sources --import-db` from `backend/`. |
+
+---
+
+## 10. Production Configuration Safeguards (`VAIDH_ENV=production`)
+
+When `VAIDH_ENV=production`, `validate_production_settings()` runs both during `create_app()` and in the FastAPI lifespan startup hook. If any requirement fails, application startup aborts with `ProductionConfigurationError` listing every violation without echoing secret values.
+
+> Passing configuration validation does **not** by itself certify production readiness; multi-worker realtime brokering, rate limiting, PostgreSQL migration/backup procedures, TLS termination, and external security review are still required.
+
+### Required Environment Variables in Production
+
+| Variable | Production Requirement |
+| --- | --- |
+| `VAIDH_ENV` | Must be `production`. |
+| `VAIDH_DATABASE_URL` | Non-empty, non-SQLite database URL (e.g. `postgresql+psycopg://...`). SQLite URLs are rejected by both startup validation and `create_db_engine()`. |
+| `VAIDH_FRONTEND_ORIGIN` | Explicit `https://` origin with no wildcards (e.g. `https://vaidh.example.com`). |
+| `VAIDH_SESSION_COOKIE_SECURE` | Must be `true` (HTTPS-only `Secure` session cookies). |
+| `VAIDH_SESSION_COOKIE_NAME` | Must be set and non-empty (default `vaidh_session`). |
+| `VAIDH_SESSION_TTL_HOURS` | Must be a positive integer. |
+| `VAIDH_DEMO_PASSWORD` | Must be **omitted** (or empty) in production. Setting any non-empty demo password is rejected; demo-account seeding (`app.seed`), database reset (`--reset`), and authentication with the local demo password are all disabled when `VAIDH_ENV=production`. |
+| `VAIDH_STORAGE_KEY_B64` | Required base64-encoded 32-byte (256-bit) AES-256-GCM key. Silent fallback to `VAIDH_STORAGE_KEY_FILE` is disabled in production. |
+| `VAIDH_STORAGE_KEY_ID` | Must be explicitly set to a non-default identifier (cannot remain `local-dev-key-1`). |
+
+### Encryption-Key Handling & Backup Requirements
+
+- Supply `VAIDH_STORAGE_KEY_B64` from your environment's secret store at runtime; never commit keys to source control or store them in the database.
+- Local key-file fallback (`VAIDH_STORAGE_KEY_FILE`) and `generate_key_file()` are disabled when `VAIDH_ENV=production`.
+- Existing ciphertext format (`AES-256-GCM`, 96-bit nonce, purpose-bound AAD) is unchanged and keys are never rotated automatically.
+- Back up encryption keys separately from database and blob backups with strict access controls; losing the key renders existing encrypted documents, revisions, comments, and AI records permanently unrecoverable.
+
+Development (`VAIDH_ENV=development`) and test (`VAIDH_ENV=test`) environments are unaffected by these production-only checks.

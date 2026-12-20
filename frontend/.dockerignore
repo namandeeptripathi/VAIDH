@@ -1,0 +1,12 @@
+node_modules/
+.next/
+.env
+.env.*
+e2e/
+tests/
+test-results/
+playwright-report/
+playwright.config.ts
+tsconfig.tsbuildinfo
+.git/
+*.zip

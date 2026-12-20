@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+.env
+.env.*
+*.key
+tests/
+scripts/
+uv.lock
+.git/

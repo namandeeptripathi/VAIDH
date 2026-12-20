@@ -1,0 +1,50 @@
+# syntax=docker/dockerfile:1
+
+FROM python:3.12-slim AS builder
+
+ENV PIP_NO_CACHE_DIR=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+WORKDIR /build
+
+COPY pyproject.toml ./
+COPY app ./app
+COPY alembic.ini ./
+COPY alembic ./alembic
+
+RUN python -m venv /opt/venv \
+    && /opt/venv/bin/pip install --upgrade pip \
+    && /opt/venv/bin/pip install .
+
+FROM python:3.12-slim AS runtime
+
+ENV PATH="/opt/venv/bin:$PATH" \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+RUN groupadd --system --gid 10001 vaidh \
+    && useradd --system --uid 10001 --gid vaidh --home-dir /nonexistent --shell /usr/sbin/nologin vaidh \
+    && mkdir -p /app /var/lib/vaidh/storage \
+    && chown -R vaidh:vaidh /app /var/lib/vaidh/storage \
+    && chmod 0700 /var/lib/vaidh/storage
+
+WORKDIR /app
+
+COPY --from=builder /opt/venv /opt/venv
+COPY --chown=vaidh:vaidh app ./app
+COPY --chown=vaidh:vaidh alembic.ini ./
+COPY --chown=vaidh:vaidh alembic ./alembic
+
+USER vaidh
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/ready', timeout=3)" || exit 1
+
+# Default to loopback-only proxy trust; Compose overrides with the exact static Nginx IP.
+ENV FORWARDED_ALLOW_IPS="127.0.0.1"
+
+# Single worker is mandatory while RealtimeHub and SlidingWindowRateLimiter remain in-process.
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1 --proxy-headers --forwarded-allow-ips \"${FORWARDED_ALLOW_IPS}\" --timeout-graceful-shutdown 30"]

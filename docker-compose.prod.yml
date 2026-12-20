@@ -1,0 +1,119 @@
+# Reference single-host production-oriented Compose deployment for VAIDH.
+# IMPORTANT:
+# - Populate a real env file outside source control (copy from .env.production.example).
+# - Run migrations ONCE before starting backend replicas (see docs/PRODUCTION_DEPLOYMENT.md).
+# - Keep backend at EXACTLY 1 replica / 1 worker while RealtimeHub and
+#   SlidingWindowRateLimiter remain in-process.
+# - A local Compose stack is a reference topology, NOT automatically certified production-grade.
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is required}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - vaidh_pg_data:/var/lib/postgresql/data
+    networks:
+      - vaidh_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      VAIDH_ENV: production
+      VAIDH_DATABASE_URL: ${VAIDH_DATABASE_URL:?VAIDH_DATABASE_URL is required}
+      VAIDH_FRONTEND_ORIGIN: ${VAIDH_FRONTEND_ORIGIN:?VAIDH_FRONTEND_ORIGIN is required}
+      VAIDH_SESSION_COOKIE_NAME: ${VAIDH_SESSION_COOKIE_NAME:-vaidh_session}
+      VAIDH_SESSION_TTL_HOURS: ${VAIDH_SESSION_TTL_HOURS:-24}
+      VAIDH_SESSION_COOKIE_SECURE: "true"
+      VAIDH_SESSION_COOKIE_SAMESITE: ${VAIDH_SESSION_COOKIE_SAMESITE:-lax}
+      VAIDH_STORAGE_ROOT: /var/lib/vaidh/storage
+      VAIDH_STORAGE_KEY_B64: ${VAIDH_STORAGE_KEY_B64:?VAIDH_STORAGE_KEY_B64 is required}
+      VAIDH_STORAGE_KEY_ID: ${VAIDH_STORAGE_KEY_ID:?VAIDH_STORAGE_KEY_ID is required}
+      VAIDH_STORAGE_PREVIOUS_KEYS_JSON: ${VAIDH_STORAGE_PREVIOUS_KEYS_JSON:-}
+      VAIDH_MAX_UPLOAD_BYTES: ${VAIDH_MAX_UPLOAD_BYTES:-10485760}
+      VAIDH_LOGIN_RATE_LIMIT_ATTEMPTS: ${VAIDH_LOGIN_RATE_LIMIT_ATTEMPTS:-5}
+      VAIDH_LOGIN_RATE_LIMIT_WINDOW_SECONDS: ${VAIDH_LOGIN_RATE_LIMIT_WINDOW_SECONDS:-300}
+      VAIDH_INVITATION_CREATE_RATE_LIMIT_ATTEMPTS: ${VAIDH_INVITATION_CREATE_RATE_LIMIT_ATTEMPTS:-20}
+      VAIDH_INVITATION_CREATE_RATE_LIMIT_WINDOW_SECONDS: ${VAIDH_INVITATION_CREATE_RATE_LIMIT_WINDOW_SECONDS:-300}
+      VAIDH_INVITATION_ACCEPT_RATE_LIMIT_ATTEMPTS: ${VAIDH_INVITATION_ACCEPT_RATE_LIMIT_ATTEMPTS:-10}
+      VAIDH_INVITATION_ACCEPT_RATE_LIMIT_WINDOW_SECONDS: ${VAIDH_INVITATION_ACCEPT_RATE_LIMIT_WINDOW_SECONDS:-300}
+      VAIDH_PASSWORD_RESET_RATE_LIMIT_ATTEMPTS: ${VAIDH_PASSWORD_RESET_RATE_LIMIT_ATTEMPTS:-5}
+      VAIDH_PASSWORD_RESET_RATE_LIMIT_WINDOW_SECONDS: ${VAIDH_PASSWORD_RESET_RATE_LIMIT_WINDOW_SECONDS:-900}
+      VAIDH_PASSWORD_RESET_TTL_MINUTES: ${VAIDH_PASSWORD_RESET_TTL_MINUTES:-30}
+      # Trust forwarded headers ONLY from the static Nginx proxy IP below (never '*').
+      FORWARDED_ALLOW_IPS: 172.28.0.10
+    volumes:
+      - vaidh_encrypted_storage:/var/lib/vaidh/storage
+    networks:
+      - vaidh_internal
+    deploy:
+      replicas: 1
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/ready', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:?NEXT_PUBLIC_API_BASE_URL is required}
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - vaidh_internal
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/login >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      frontend:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/nginx/vaidh.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${VAIDH_TLS_CERT_DIR:?VAIDH_TLS_CERT_DIR is required}:/etc/nginx/certs:ro
+    networks:
+      vaidh_internal:
+        ipv4_address: 172.28.0.10
+
+networks:
+  vaidh_internal:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+
+volumes:
+  vaidh_pg_data:
+  vaidh_encrypted_storage:
