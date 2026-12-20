@@ -67,26 +67,43 @@ export function DocumentPreviewModal({ target, onClose }: DocumentPreviewModalPr
     };
   }, [target.id, target.detected_file_type]);
 
+  useEffect(() => {
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        onClose();
+      }
+    }
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [onClose]);
+
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true">
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="preview-modal-title"
+    >
       <div className="modal-panel">
         <div className="modal-header">
-          <div>
-            <h2 style={{ margin: 0, fontSize: "1.1rem" }}>{target.display_name}</h2>
+          <div className="modal-title-wrap">
+            <h2 id="preview-modal-title" className="modal-title">
+              {target.display_name}
+            </h2>
             <span className="muted-sm">
               Authorized preview &middot; {target.detected_file_type.toUpperCase()}
             </span>
           </div>
-          <div style={{ display: "flex", gap: "0.5rem" }}>
+          <div className="modal-actions">
             <a
-              className="btn btn-secondary"
+              className="btn btn-secondary btn-sm"
               href={api.downloadUrl(target.id)}
               target="_blank"
               rel="noreferrer"
             >
               Download
             </a>
-            <button type="button" className="btn btn-secondary" onClick={onClose}>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={onClose}>
               Close
             </button>
           </div>

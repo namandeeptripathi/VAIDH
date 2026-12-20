@@ -61,85 +61,111 @@ export function EditableDocumentsPanel({
   }
 
   return (
-    <section className="panel" style={{ marginBottom: "1.25rem" }}>
-      <div className="workspace-header">
+    <section className="panel ws-panel" aria-labelledby="editable-drafts-heading">
+      <div className="ws-panel-header">
         <div>
-          <h2 style={{ margin: 0, fontSize: "1.15rem" }}>Editable Drafts &amp; Revisions</h2>
-          <p className="muted-sm" style={{ margin: "0.15rem 0 0" }}>
-            Separate from immutable uploaded originals. Every save creates an encrypted, immutable revision.
+          <h2 id="editable-drafts-heading" className="ws-panel-title">
+            Editable Drafts &amp; Revisions
+          </h2>
+          <p className="ws-panel-subtitle">
+            Separate from immutable uploaded originals. Open a draft to edit, branch, request
+            review, or merge changes.
           </p>
         </div>
 
         {canEdit && (
-          <form onSubmit={handleCreateBlank} className="inline-form">
+          <form onSubmit={handleCreateBlank} className="ws-inline-create">
             <input
               type="text"
               value={newTitle}
               onChange={(e) => setNewTitle(e.target.value)}
-              placeholder="New draft title"
+              placeholder="New draft title..."
               aria-label="New draft title"
+              className="ws-input"
+              disabled={creating}
             />
-            <button type="submit" className="btn btn-secondary btn-sm" disabled={creating}>
-              {creating ? "Creating..." : "New draft"}
+            <button
+              type="submit"
+              className="btn btn-primary btn-inline btn-sm"
+              disabled={creating || !newTitle.trim()}
+            >
+              {creating ? (
+                <>
+                  <span className="spinner" aria-hidden="true" />
+                  <span>Creating...</span>
+                </>
+              ) : (
+                "New draft"
+              )}
             </button>
           </form>
         )}
       </div>
 
       {error && (
-        <div className="alert-error" role="alert" style={{ marginTop: "0.75rem" }}>
+        <div className="alert-error ws-alert" role="alert">
           {error}
         </div>
       )}
 
       {loading ? (
-        <p className="muted-sm" style={{ marginTop: "0.75rem" }}>
-          Loading editable drafts...
-        </p>
+        <div className="ws-loading" role="status" aria-live="polite">
+          <span className="spinner" aria-hidden="true" />
+          <span>Loading editable drafts...</span>
+        </div>
       ) : drafts.length === 0 ? (
-        <p className="muted-sm" style={{ marginTop: "0.75rem" }}>
-          No editable drafts yet. Click &ldquo;Edit Copy&rdquo; on any uploaded document above or create a new draft.
-        </p>
+        <div className="ws-empty">
+          <p className="ws-empty-title">No editable drafts yet</p>
+          <p className="ws-empty-text">
+            {canEdit
+              ? 'Create a new draft above or click "Edit Copy" on any uploaded document below to begin drafting and branching.'
+              : "No editable drafts have been created for this matter yet."}
+          </p>
+        </div>
       ) : (
-        <table className="table" style={{ marginTop: "0.75rem" }}>
-          <thead>
-            <tr>
-              <th>Title</th>
-              <th>Origin</th>
-              <th>Current Revision</th>
-              <th>Updated</th>
-              <th>Actions</th>
-            </tr>
-          </thead>
-          <tbody>
-            {drafts.map((draft) => (
-              <tr key={draft.id}>
-                <td>
-                  <strong>{draft.title}</strong>
-                </td>
-                <td className="muted-sm">
-                  {draft.source_display_name
-                    ? `${draft.source_display_name}${draft.source_revision != null ? ` (v${draft.source_revision})` : ""}`
-                    : "Blank draft"}
-                </td>
-                <td>
-                  <span className="badge">Rev {draft.current_revision_number}</span>
-                </td>
-                <td className="muted-sm">
-                  {new Date(draft.updated_at).toLocaleString()}
-                </td>
-                <td>
-                  <Link
-                    href={`/matters/${encodeURIComponent(matterId)}/editor/${encodeURIComponent(draft.id)}`}
-                    className="btn btn-secondary btn-sm"
-                  >
-                    Open editor
-                  </Link>
-                </td>
+        <div className="table-scroll">
+          <table className="table ws-table">
+            <thead>
+              <tr>
+                <th>Title</th>
+                <th>Origin</th>
+                <th>Revision</th>
+                <th>Updated</th>
+                <th className="ws-col-actions">Actions</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {drafts.map((draft) => (
+                <tr key={draft.id}>
+                  <td>
+                    <span className="ws-cell-strong">{draft.title}</span>
+                  </td>
+                  <td className="muted-sm">
+                    {draft.source_display_name
+                      ? `${draft.source_display_name}${draft.source_revision != null ? ` (v${draft.source_revision})` : ""}`
+                      : "Blank draft"}
+                  </td>
+                  <td>
+                    <span className="badge badge-accent">
+                      Rev {draft.current_revision_number}
+                    </span>
+                  </td>
+                  <td className="muted-sm ws-nowrap">
+                    {new Date(draft.updated_at).toLocaleString()}
+                  </td>
+                  <td className="ws-col-actions">
+                    <Link
+                      href={`/matters/${encodeURIComponent(matterId)}/editor/${encodeURIComponent(draft.id)}`}
+                      className="btn btn-secondary btn-sm"
+                    >
+                      Open editor &rarr;
+                    </Link>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       )}
     </section>
   );

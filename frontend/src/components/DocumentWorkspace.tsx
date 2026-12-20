@@ -3,6 +3,7 @@
 import { useRouter } from "next/navigation";
 import { FormEvent, useCallback, useEffect, useState } from "react";
 import { ApiError, api } from "@/lib/api";
+import { getSearchTruncationMessage } from "@/lib/format";
 import type {
   DocumentItem,
   FolderItem,
@@ -206,30 +207,33 @@ export function DocumentWorkspace({
   }
 
   return (
-    <section className="panel" style={{ marginBottom: "1.25rem" }}>
-      <div className="workspace-header">
+    <section className="panel ws-panel" aria-labelledby="documents-folders-heading">
+      <div className="ws-panel-header">
         <div>
-          <h2 style={{ margin: 0, fontSize: "1.15rem" }}>Documents &amp; Folders</h2>
-          <p className="muted-sm" style={{ margin: "0.15rem 0 0" }}>
+          <h2 id="documents-folders-heading" className="ws-panel-title">
+            Documents &amp; Folders
+          </h2>
+          <p className="ws-panel-subtitle">
             Encrypted at rest (AES-256-GCM). Access is rechecked on every request.
           </p>
         </div>
 
-        <form onSubmit={handleSearch} className="search-form">
+        <form onSubmit={handleSearch} className="ws-search-form" role="search">
           <input
             type="search"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search this matter..."
             aria-label="Search this matter"
+            className="ws-input"
           />
-          <button type="submit" className="btn btn-secondary" disabled={searching}>
+          <button type="submit" className="btn btn-secondary btn-sm" disabled={searching}>
             {searching ? "Searching..." : "Search"}
           </button>
           {searchResult && (
             <button
               type="button"
-              className="btn btn-secondary"
+              className="btn btn-subtle btn-sm"
               onClick={() => {
                 setSearchQuery("");
                 setSearchResult(null);
@@ -242,85 +246,98 @@ export function DocumentWorkspace({
       </div>
 
       {actionError && (
-        <div className="alert-error" role="alert" style={{ marginTop: "0.75rem" }}>
+        <div className="alert-error ws-alert" role="alert">
           {actionError}
         </div>
       )}
       {actionMessage && (
-        <div className="alert-success" role="status" style={{ marginTop: "0.75rem" }}>
+        <div className="alert-success ws-alert" role="status">
           {actionMessage}
         </div>
       )}
 
       {searchResult ? (
-        <div style={{ marginTop: "1rem" }}>
-          <h3 style={{ margin: "0 0 0.5rem", fontSize: "0.95rem" }}>
+        <div className="ws-search-results">
+          <h3 className="ws-search-title">
             Search results for &ldquo;{searchResult.query}&rdquo; ({searchResult.results.length})
           </h3>
           {searchResult.unindexed_count > 0 && (
-            <p className="muted-sm" style={{ marginBottom: "0.5rem" }}>
+            <p className="muted-sm ws-search-note">
               Note: {searchResult.unindexed_count} file(s) in this matter are not text-indexed.
             </p>
           )}
+          {(() => {
+            const truncationMessage = getSearchTruncationMessage(searchResult.truncated);
+            return truncationMessage ? (
+              <p className="muted-sm ws-search-note" role="status">
+                {truncationMessage}
+              </p>
+            ) : null;
+          })()}
           {searchResult.results.length === 0 ? (
-            <p className="muted-sm">No authorized documents matched your search.</p>
+            <div className="ws-empty">
+              <p className="ws-empty-title">No matching documents</p>
+              <p className="ws-empty-text">No authorized documents matched your search.</p>
+            </div>
           ) : (
-            <table className="table">
-              <thead>
-                <tr>
-                  <th>Document</th>
-                  <th>Match</th>
-                  <th>Snippet</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {searchResult.results.map((hit) => (
-                  <tr key={hit.document_id}>
-                    <td>
-                      <strong>{hit.display_name}</strong>
-                      <div className="muted-sm">
-                        {hit.detected_file_type.toUpperCase()} &middot;{" "}
-                        {hit.status === "staged_replacement" ? "Staged replacement" : hit.status}
-                      </div>
-                    </td>
-                    <td>
-                      <span className="badge">{hit.match_in}</span>
-                    </td>
-                    <td className="muted-sm">{hit.snippet ?? "Matched filename"}</td>
-                    <td>
-                      <div className="row-actions">
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-sm"
-                          onClick={() =>
-                            setPreviewTarget({
-                              id: hit.document_id,
-                              display_name: hit.display_name,
-                              detected_file_type: hit.detected_file_type,
-                            })
-                          }
-                        >
-                          Preview
-                        </button>
-                        <a
-                          className="btn btn-secondary btn-sm"
-                          href={api.downloadUrl(hit.document_id)}
-                        >
-                          Download
-                        </a>
-                      </div>
-                    </td>
+            <div className="table-scroll">
+              <table className="table ws-table">
+                <thead>
+                  <tr>
+                    <th>Document</th>
+                    <th>Match</th>
+                    <th>Snippet</th>
+                    <th className="ws-col-actions">Actions</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {searchResult.results.map((hit) => (
+                    <tr key={hit.document_id}>
+                      <td>
+                        <span className="ws-cell-strong">{hit.display_name}</span>
+                        <div className="muted-sm">
+                          {hit.detected_file_type.toUpperCase()} &middot;{" "}
+                          {hit.status === "staged_replacement" ? "Staged replacement" : hit.status}
+                        </div>
+                      </td>
+                      <td>
+                        <span className="badge">{hit.match_in}</span>
+                      </td>
+                      <td className="muted-sm">{hit.snippet ?? "Matched filename"}</td>
+                      <td className="ws-col-actions">
+                        <div className="row-actions ws-row-actions">
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={() =>
+                              setPreviewTarget({
+                                id: hit.document_id,
+                                display_name: hit.display_name,
+                                detected_file_type: hit.detected_file_type,
+                              })
+                            }
+                          >
+                            Preview
+                          </button>
+                          <a
+                            className="btn btn-secondary btn-sm"
+                            href={api.downloadUrl(hit.document_id)}
+                          >
+                            Download
+                          </a>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           )}
         </div>
       ) : (
         <>
-          <div className="workspace-toolbar">
-            <nav className="breadcrumbs" aria-label="Folder breadcrumbs">
+          <div className="workspace-toolbar ws-toolbar">
+            <nav className="breadcrumbs ws-breadcrumbs" aria-label="Folder breadcrumbs">
               <button
                 type="button"
                 className="breadcrumb-link"
@@ -330,7 +347,9 @@ export function DocumentWorkspace({
               </button>
               {workspace?.breadcrumbs.map((crumb) => (
                 <span key={crumb.id}>
-                  {" / "}
+                  <span className="ws-crumb-sep" aria-hidden="true">
+                    /
+                  </span>
                   <button
                     type="button"
                     className="breadcrumb-link"
@@ -343,7 +362,7 @@ export function DocumentWorkspace({
             </nav>
 
             {canModify && (
-              <div className="toolbar-actions">
+              <div className="toolbar-actions ws-toolbar-actions">
                 <form onSubmit={handleCreateFolder} className="inline-form">
                   <input
                     type="text"
@@ -351,20 +370,30 @@ export function DocumentWorkspace({
                     onChange={(e) => setNewFolderName(e.target.value)}
                     placeholder="New folder name"
                     aria-label="New folder name"
+                    className="ws-input ws-input-sm"
                   />
                   <button type="submit" className="btn btn-secondary btn-sm">
                     Create folder
                   </button>
                 </form>
 
-                <label className="btn btn-secondary btn-sm" style={{ cursor: "pointer" }}>
-                  {uploading ? "Uploading..." : "Upload PDF/DOCX"}
+                <label
+                  className={`btn btn-primary btn-inline btn-sm ws-upload-label ${uploading ? "disabled" : ""}`}
+                >
+                  {uploading ? (
+                    <>
+                      <span className="spinner" aria-hidden="true" />
+                      <span>Uploading...</span>
+                    </>
+                  ) : (
+                    "Upload PDF / DOCX"
+                  )}
                   <input
                     type="file"
                     accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
                     onChange={handleUpload}
                     disabled={uploading}
-                    style={{ display: "none" }}
+                    className="sr-only"
                   />
                 </label>
               </div>
@@ -372,160 +401,83 @@ export function DocumentWorkspace({
           </div>
 
           {loading ? (
-            <p className="muted-sm">Loading folders and documents...</p>
+            <div className="ws-loading" role="status" aria-live="polite">
+              <span className="spinner" aria-hidden="true" />
+              <span>Loading folders and documents...</span>
+            </div>
           ) : error ? (
-            <div className="alert-error">{error}</div>
+            <div className="alert-error ws-alert" role="alert">
+              {error}
+            </div>
           ) : workspace && workspace.folders.length === 0 && workspace.documents.length === 0 ? (
-            <p className="muted-sm">This folder is empty.</p>
+            <div className="ws-empty">
+              <p className="ws-empty-title">This folder is empty</p>
+              <p className="ws-empty-text">
+                {canModify
+                  ? "Upload a PDF or DOCX file or create a subfolder using the toolbar above."
+                  : "No files or folders have been added to this location yet."}
+              </p>
+            </div>
           ) : (
-            <table className="table">
-              <thead>
-                <tr>
-                  <th>Name</th>
-                  <th>Type / Status</th>
-                  <th>Size</th>
-                  <th>Updated</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {workspace?.folders.map((folder) => (
-                  <tr key={folder.id}>
-                    <td>
-                      <button
-                        type="button"
-                        className="folder-link"
-                        onClick={() => setCurrentFolderId(folder.id)}
-                      >
-                        [Folder] {folder.name}
-                      </button>
-                    </td>
-                    <td>
-                      <span className="badge">folder</span>
-                    </td>
-                    <td className="muted-sm">&mdash;</td>
-                    <td className="muted-sm">
-                      {new Date(folder.updated_at).toLocaleDateString()}
-                    </td>
-                    <td>
-                      {canModify ? (
-                        <div className="row-actions">
-                          <button
-                            type="button"
-                            className="btn btn-secondary btn-sm"
-                            onClick={() => handleRenameFolder(folder)}
-                          >
-                            Rename
-                          </button>
-                          <select
-                            className="move-select"
-                            aria-label={`Move folder ${folder.name}`}
-                            defaultValue=""
-                            onChange={(e) => {
-                              if (e.target.value) handleMoveFolder(folder, e.target.value);
-                              e.target.value = "";
-                            }}
-                          >
-                            <option value="" disabled>
-                              Move to...
-                            </option>
-                            <option value="__root__">Root</option>
-                            {workspace.all_folders
-                              .filter((f) => f.id !== folder.id)
-                              .map((f) => (
-                                <option key={f.id} value={f.id}>
-                                  {f.name}
-                                </option>
-                              ))}
-                          </select>
-                          <button
-                            type="button"
-                            className="btn btn-secondary btn-sm"
-                            onClick={() => handleDeleteFolder(folder)}
-                          >
-                            Delete
-                          </button>
-                        </div>
-                      ) : (
-                        <span className="muted-sm">Read only</span>
-                      )}
-                    </td>
+            <div className="table-scroll">
+              <table className="table ws-table">
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Type / Status</th>
+                    <th>Size</th>
+                    <th>Updated</th>
+                    <th className="ws-col-actions">Actions</th>
                   </tr>
-                ))}
-
-                {workspace?.documents.map((doc) => (
-                  <tr key={doc.id}>
-                    <td>
-                      <strong>{doc.display_name}</strong>
-                      {doc.source_id && (
-                        <div className="muted-sm">
-                          Source: {doc.source_id} v{doc.source_revision}
-                          {doc.replaces_source_revision != null
-                            ? ` (replaces v${doc.replaces_source_revision})`
-                            : ""}
-                        </div>
-                      )}
-                    </td>
-                    <td>
-                      <span className="badge" style={{ marginRight: "0.35rem" }}>
-                        {doc.detected_file_type}
-                      </span>
-                      {doc.status === "staged_replacement" ? (
-                        <span className="badge badge-staged">staged replacement</span>
-                      ) : (
-                        <span className="badge">{doc.status}</span>
-                      )}
-                    </td>
-                    <td className="muted-sm">{formatBytes(doc.size_bytes)}</td>
-                    <td className="muted-sm">
-                      {new Date(doc.updated_at).toLocaleDateString()}
-                    </td>
-                    <td>
-                      <div className="row-actions">
+                </thead>
+                <tbody>
+                  {workspace?.folders.map((folder) => (
+                    <tr key={folder.id}>
+                      <td>
                         <button
                           type="button"
-                          className="btn btn-secondary btn-sm"
-                          onClick={() =>
-                            setPreviewTarget({
-                              id: doc.id,
-                              display_name: doc.display_name,
-                              detected_file_type: doc.detected_file_type,
-                            })
-                          }
+                          className="folder-link ws-folder-link"
+                          onClick={() => setCurrentFolderId(folder.id)}
                         >
-                          Preview
-                        </button>
-                        <a
-                          className="btn btn-secondary btn-sm"
-                          href={api.downloadUrl(doc.id)}
-                        >
-                          Download
-                        </a>
-                        {canEdit && (
-                          <button
-                            type="button"
-                            className="btn btn-secondary btn-sm"
-                            disabled={creatingEditableId === doc.id}
-                            onClick={() => handleCreateEditableCopy(doc)}
+                          <svg
+                            className="ws-folder-icon"
+                            viewBox="0 0 16 16"
+                            fill="none"
+                            aria-hidden="true"
                           >
-                            {creatingEditableId === doc.id ? "Opening..." : "Edit Copy"}
-                          </button>
-                        )}
-                        {canModify && (
-                          <>
+                            <path
+                              d="M1.75 4.25A1.25 1.25 0 013 3h2.8l1.2 1.5H13A1.25 1.25 0 0114.25 5.75v6A1.25 1.25 0 0113 13H3a1.25 1.25 0 01-1.25-1.25v-7.5z"
+                              stroke="currentColor"
+                              strokeWidth="1.3"
+                              strokeLinejoin="round"
+                            />
+                          </svg>
+                          <span>{folder.name}</span>
+                        </button>
+                      </td>
+                      <td>
+                        <span className="badge">folder</span>
+                      </td>
+                      <td className="muted-sm">&mdash;</td>
+                      <td className="muted-sm ws-nowrap">
+                        {new Date(folder.updated_at).toLocaleDateString()}
+                      </td>
+                      <td className="ws-col-actions">
+                        {canModify ? (
+                          <div className="row-actions ws-row-actions">
                             <button
                               type="button"
                               className="btn btn-secondary btn-sm"
-                              onClick={() => handleRenameDocument(doc)}
+                              onClick={() => handleRenameFolder(folder)}
                             >
                               Rename
                             </button>
                             <select
                               className="move-select"
-                              aria-label={`Move document ${doc.display_name}`}
+                              aria-label={`Move folder ${folder.name}`}
                               defaultValue=""
                               onChange={(e) => {
-                                if (e.target.value) handleMoveDocument(doc, e.target.value);
+                                if (e.target.value) handleMoveFolder(folder, e.target.value);
                                 e.target.value = "";
                               }}
                             >
@@ -533,20 +485,126 @@ export function DocumentWorkspace({
                                 Move to...
                               </option>
                               <option value="__root__">Root</option>
-                              {workspace.all_folders.map((f) => (
-                                <option key={f.id} value={f.id}>
-                                  {f.name}
-                                </option>
-                              ))}
+                              {workspace.all_folders
+                                .filter((f) => f.id !== folder.id)
+                                .map((f) => (
+                                  <option key={f.id} value={f.id}>
+                                    {f.name}
+                                  </option>
+                                ))}
                             </select>
-                          </>
+                            <button
+                              type="button"
+                              className="btn btn-subtle btn-sm ws-delete-btn"
+                              onClick={() => handleDeleteFolder(folder)}
+                            >
+                              Delete
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="muted-sm">Read only</span>
                         )}
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+                      </td>
+                    </tr>
+                  ))}
+
+                  {workspace?.documents.map((doc) => (
+                    <tr key={doc.id}>
+                      <td>
+                        <span className="ws-cell-strong">{doc.display_name}</span>
+                        {doc.source_id && (
+                          <div className="muted-sm">
+                            Source: {doc.source_id} v{doc.source_revision}
+                            {doc.replaces_source_revision != null
+                              ? ` (replaces v${doc.replaces_source_revision})`
+                              : ""}
+                          </div>
+                        )}
+                      </td>
+                      <td>
+                        <div className="ws-status-pills">
+                          <span className="badge ws-type-badge">
+                            {doc.detected_file_type.toUpperCase()}
+                          </span>
+                          {doc.status === "staged_replacement" ? (
+                            <span className="badge badge-staged">staged replacement</span>
+                          ) : (
+                            <span className="badge">{doc.status}</span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="muted-sm ws-nowrap">{formatBytes(doc.size_bytes)}</td>
+                      <td className="muted-sm ws-nowrap">
+                        {new Date(doc.updated_at).toLocaleDateString()}
+                      </td>
+                      <td className="ws-col-actions">
+                        <div className="row-actions ws-row-actions">
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={() =>
+                              setPreviewTarget({
+                                id: doc.id,
+                                display_name: doc.display_name,
+                                detected_file_type: doc.detected_file_type,
+                              })
+                            }
+                          >
+                            Preview
+                          </button>
+                          <a
+                            className="btn btn-secondary btn-sm"
+                            href={api.downloadUrl(doc.id)}
+                          >
+                            Download
+                          </a>
+                          {canEdit && (
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-inline btn-sm"
+                              disabled={creatingEditableId === doc.id}
+                              onClick={() => handleCreateEditableCopy(doc)}
+                            >
+                              {creatingEditableId === doc.id ? "Opening..." : "Edit Copy"}
+                            </button>
+                          )}
+                          {canModify && (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                onClick={() => handleRenameDocument(doc)}
+                              >
+                                Rename
+                              </button>
+                              <select
+                                className="move-select"
+                                aria-label={`Move document ${doc.display_name}`}
+                                defaultValue=""
+                                onChange={(e) => {
+                                  if (e.target.value) handleMoveDocument(doc, e.target.value);
+                                  e.target.value = "";
+                                }}
+                              >
+                                <option value="" disabled>
+                                  Move to...
+                                </option>
+                                <option value="__root__">Root</option>
+                                {workspace.all_folders.map((f) => (
+                                  <option key={f.id} value={f.id}>
+                                    {f.name}
+                                  </option>
+                                ))}
+                              </select>
+                            </>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           )}
         </>
       )}

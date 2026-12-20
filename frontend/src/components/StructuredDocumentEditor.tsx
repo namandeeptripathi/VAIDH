@@ -1,8 +1,33 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, api } from "@/lib/api";
+import {
+  blockKindLabel,
+  computeListSequenceNumbers,
+  getBlockAnchorLabel,
+  getBlockDisplayLabel,
+  reconcileBlockRuns,
+} from "@/lib/editorBlocks";
+import {
+  DEFAULT_DOCUMENT_LAYOUT,
+  type DocumentFontFamily,
+  type DocumentFontSizePt,
+  type DocumentLayoutConfig,
+  type PageSize,
+} from "@/lib/documentLayout";
+import {
+  evaluateSaveAttempt,
+  isDirtySaveState,
+  resolveEditSaveState,
+  resolveSaveFailure,
+  resolveSaveSuccess,
+  shouldHandleSaveShortcut,
+  type EditorSaveState,
+} from "@/lib/editorSaveState";
+import { serializeStructuredContentCanonical } from "@/lib/tiptapAdapter";
 import { useDocumentRealtime } from "@/hooks/useDocumentRealtime";
 import {
   InMemorySaveBuffer,
@@ -23,15 +48,44 @@ import type {
   RevisionDetail,
   RevisionSummaryItem,
 } from "@/lib/types";
-import { AIAssistantPanel } from "./AIAssistantPanel";
-import { BranchReviewMergePanel } from "./BranchReviewMergePanel";
+import { DocumentEditorCanvas } from "./DocumentEditorCanvas";
 import { DocumentPreviewModal } from "./DocumentPreviewModal";
 
-type SaveState = "loading" | "saved" | "unsaved" | "saving" | "offline" | "conflict" | "error";
+const AIAssistantPanel = dynamic(
+  () => import("./AIAssistantPanel").then((m) => m.AIAssistantPanel),
+  { ssr: false },
+);
+
+const BranchReviewMergePanel = dynamic(
+  () => import("./BranchReviewMergePanel").then((m) => m.BranchReviewMergePanel),
+  { ssr: false },
+);
+
+/**
+ * Temporary feature flag for Phase 3 Tiptap Rich-Text Canvas rollout.
+ * - Enabled by default (`NEXT_PUBLIC_ENABLE_TIPTAP_EDITOR` unset or `"true"`).
+ * - Set `NEXT_PUBLIC_ENABLE_TIPTAP_EDITOR=false` to fall back to the legacy
+ *   textarea-based canvas. Only one editor instance is ever mounted.
+ */
+const USE_TIPTAP_EDITOR = process.env.NEXT_PUBLIC_ENABLE_TIPTAP_EDITOR !== "false";
+
+type SaveState = EditorSaveState;
+
+export interface EditorContextMeta {
+  title: string;
+  revisionCount: number;
+  commentCount: number;
+  referenceCount: number;
+  isDirty: boolean;
+}
 
 interface StructuredDocumentEditorProps {
   matterId: string;
   editableDocId: string;
+  firmName?: string;
+  activeView?: "editor" | "history" | "comments" | "references";
+  onViewChange?: (view: "editor" | "history" | "comments" | "references") => void;
+  onContextChange?: (meta: EditorContextMeta) => void;
 }
 
 function generateClientId(prefix: string): string {
@@ -55,23 +109,16 @@ function cloneBlocks(blocks: EditorBlock[]): EditorBlock[] {
   }));
 }
 
-function blockKindLabel(kind: EditorBlockKind): string {
-  switch (kind) {
-    case "heading":
-      return "Heading";
-    case "bullet_item":
-      return "Bullet item";
-    case "numbered_item":
-      return "Numbered item";
-    default:
-      return "Paragraph";
-  }
-}
-
 export function StructuredDocumentEditor({
   matterId,
   editableDocId,
+  firmName,
+  activeView,
+  onViewChange,
+  onContextChange,
 }: StructuredDocumentEditorProps) {
+  const canvasSectionRef = useRef<HTMLDivElement>(null);
+  const sidePanelRef = useRef<HTMLElement>(null);
   const [doc, setDoc] = useState<EditableDocumentDetail | null>(null);
   const [branches, setBranches] = useState<BranchSummary[]>([]);
   const [activeBranchId, setActiveBranchId] = useState<string | null>(null);
@@ -82,6 +129,7 @@ export function StructuredDocumentEditor({
 
   const [blocks, setBlocks] = useState<EditorBlock[]>([]);
   const [baseRevisionId, setBaseRevisionId] = useState<string | null>(null);
+  const [externalSyncNonce, setExternalSyncNonce] = useState(0);
   const [changeSummary, setChangeSummary] = useState("");
 
   const [saveState, setSaveState] = useState<SaveState>("loading");
@@ -97,6 +145,10 @@ export function StructuredDocumentEditor({
   const pendingIdempotencyKeyRef = useRef<string | null>(null);
   const saveBufferRef = useRef(new InMemorySaveBuffer());
   const autoRetryingRef = useRef(false);
+  const saveInFlightRef = useRef(false);
+  const lastSavedCanonicalRef = useRef<string | null>(null);
+  const blocksRef = useRef<EditorBlock[]>([]);
+  blocksRef.current = blocks;
 
   // Realtime collaboration & recovery state
   const [focusedBlockId, setFocusedBlockId] = useState<string | null>(null);
@@ -110,8 +162,43 @@ export function StructuredDocumentEditor({
   } | null>(null);
   const [savingAsBranch, setSavingAsBranch] = useState(false);
 
-  // Side panel tab: history | comments | references
-  const [activeTab, setActiveTab] = useState<"history" | "comments" | "references">("history");
+  // Side panel tab: derived directly from controlled activeView when an inspector view is selected.
+  const [internalTab, setInternalTab] = useState<"history" | "comments" | "references">("history");
+  const activeTab: "history" | "comments" | "references" =
+    activeView && activeView !== "editor" ? activeView : internalTab;
+
+  // Compact contextual drawer for Workflows (Branches / Reviews / Merge) and AI Assistant.
+  const [openDrawer, setOpenDrawer] = useState<"workflows" | "ai" | null>(null);
+
+  // Presentation-only document layout (strictly in-memory; never stored in EditorBlock[] or localStorage).
+  const [layout, setLayout] = useState<DocumentLayoutConfig>(DEFAULT_DOCUMENT_LAYOUT);
+  const [layoutOpen, setLayoutOpen] = useState(false);
+  const layoutPopoverRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!openDrawer && !layoutOpen) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        setOpenDrawer(null);
+        setLayoutOpen(false);
+      }
+    }
+    function onMouseDown(e: MouseEvent) {
+      if (
+        layoutOpen &&
+        layoutPopoverRef.current &&
+        !layoutPopoverRef.current.contains(e.target as Node)
+      ) {
+        setLayoutOpen(false);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("mousedown", onMouseDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("mousedown", onMouseDown);
+    };
+  }, [openDrawer, layoutOpen]);
 
   // Comment form
   const [commentBody, setCommentBody] = useState("");
@@ -131,16 +218,49 @@ export function StructuredDocumentEditor({
     detected_file_type: string;
   } | null>(null);
 
-  const isDirty =
-    saveState === "unsaved" ||
-    saveState === "conflict" ||
-    saveState === "error" ||
-    saveState === "offline";
+  const isDirty = isDirtySaveState(saveState);
   const canEdit = Boolean(doc?.permissions.can_edit) && !revokedAccess;
   const canComment = Boolean(doc?.permissions.can_comment) && !revokedAccess;
 
   // Refs for reading current editor state inside realtime callbacks without tearing down WS.
   const isDirtyRef = useRef(isDirty);
+  isDirtyRef.current = isDirty;
+
+  // Report lightweight document metadata up to the contextual sidebar.
+  const docTitle = doc?.title ?? "";
+  const revisionCount = revisions.length;
+  const commentCount = comments.length;
+  const referenceCount = references.length;
+  useEffect(() => {
+    if (!onContextChange) return;
+    onContextChange({
+      title: docTitle,
+      revisionCount,
+      commentCount,
+      referenceCount,
+      isDirty,
+    });
+  }, [onContextChange, docTitle, revisionCount, commentCount, referenceCount, isDirty]);
+
+  // Scroll the selected region into view on narrower single-column viewports.
+  useEffect(() => {
+    if (!activeView) return;
+    if (activeView === "editor") {
+      if (typeof window !== "undefined" && window.innerWidth <= 1024) {
+        canvasSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+      return;
+    }
+    setInternalTab(activeView);
+    if (typeof window !== "undefined" && window.innerWidth <= 1024) {
+      sidePanelRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }, [activeView]);
+
+  function selectPanelTab(tab: "history" | "comments" | "references") {
+    setInternalTab(tab);
+    onViewChange?.(tab);
+  }
   const activeBranchIdRef = useRef(activeBranchId);
   const baseRevisionIdRef = useRef(baseRevisionId);
   useEffect(() => {
@@ -191,8 +311,11 @@ export function StructuredDocumentEditor({
             });
           } else if (opts.reloadBlocksIfClean) {
             const branchDetail = await api.getBranch(editableDocId, currentBranch.id);
-            setBlocks(cloneBlocks(branchDetail.head_revision.content.blocks));
+            const loadedBlocks = cloneBlocks(branchDetail.head_revision.content.blocks);
+            setBlocks(loadedBlocks);
+            lastSavedCanonicalRef.current = serializeStructuredContentCanonical(loadedBlocks);
             setBaseRevisionId(branchDetail.head_revision.id);
+            setExternalSyncNonce((n) => n + 1);
             setStaleNotice(null);
             setSaveState("saved");
           }
@@ -331,12 +454,16 @@ export function StructuredDocumentEditor({
         prev && branchList.some((b) => b.id === prev) ? prev : (defaultBranch?.id ?? null),
       );
       if (detail.current_revision) {
-        setBlocks(cloneBlocks(detail.current_revision.content.blocks));
+        const loadedBlocks = cloneBlocks(detail.current_revision.content.blocks);
+        setBlocks(loadedBlocks);
+        lastSavedCanonicalRef.current = serializeStructuredContentCanonical(loadedBlocks);
         setBaseRevisionId(detail.current_revision.id);
       } else {
         setBlocks([]);
+        lastSavedCanonicalRef.current = null;
         setBaseRevisionId(null);
       }
+      setExternalSyncNonce((n) => n + 1);
       setInspectingRevision(null);
       pendingIdempotencyKeyRef.current = null;
       setSaveState("saved");
@@ -366,8 +493,11 @@ export function StructuredDocumentEditor({
         setBranches(latestBranches);
         setActiveBranchId(branchDetail.id);
         setRevisions(branchRevs);
-        setBlocks(cloneBlocks(branchDetail.head_revision.content.blocks));
+        const loadedBlocks = cloneBlocks(branchDetail.head_revision.content.blocks);
+        setBlocks(loadedBlocks);
+        lastSavedCanonicalRef.current = serializeStructuredContentCanonical(loadedBlocks);
         setBaseRevisionId(branchDetail.head_revision.id);
+        setExternalSyncNonce((n) => n + 1);
         setInspectingRevision(null);
         pendingIdempotencyKeyRef.current = null;
         setSaveState("saved");
@@ -402,9 +532,34 @@ export function StructuredDocumentEditor({
     setStatusMessage(null);
   }, []);
 
+  const handleTiptapChange = useCallback((nextBlocks: EditorBlock[]) => {
+    setBlocks(nextBlocks);
+    blocksRef.current = nextBlocks;
+    const nextCanonical = serializeStructuredContentCanonical(nextBlocks);
+    setSaveState((prev) => {
+      const transition = resolveEditSaveState({
+        nextCanonical,
+        lastSavedCanonical: lastSavedCanonicalRef.current,
+        currentSaveState: prev,
+      });
+      if (transition.clearPendingBuffer) {
+        pendingIdempotencyKeyRef.current = null;
+        saveBufferRef.current.clear();
+      }
+      if (transition.clearStatusMessage) {
+        setStatusMessage(null);
+      }
+      return transition.nextSaveState;
+    });
+  }, []);
+
   function updateBlockText(blockId: string, nextText: string) {
     setBlocks((prev) =>
-      prev.map((b) => (b.block_id === blockId ? { ...b, text: nextText, runs: undefined } : b)),
+      prev.map((b) =>
+        b.block_id === blockId
+          ? { ...b, text: nextText, runs: reconcileBlockRuns(b.text, nextText, b.runs) }
+          : b,
+      ),
     );
     markDirty();
   }
@@ -465,7 +620,22 @@ export function StructuredDocumentEditor({
   }
 
   const handleSave = useCallback(async () => {
-    if (!canEdit || !baseRevisionId || blocks.length === 0 || revokedAccess) return;
+    const attempt = evaluateSaveAttempt({
+      canEdit,
+      baseRevisionId,
+      blocks,
+      revokedAccess,
+      isInFlight: saveInFlightRef.current,
+      lastSavedCanonical: lastSavedCanonicalRef.current,
+      hasPendingBuffer: saveBufferRef.current.hasPending(),
+    });
+    if (!attempt.shouldProceed) {
+      if (attempt.nextSaveState === "saved") {
+        setSaveState((prev) => (prev === "conflict" ? "conflict" : "saved"));
+      }
+      return;
+    }
+
     if (!pendingIdempotencyKeyRef.current) {
       pendingIdempotencyKeyRef.current = generateIdempotencyKey();
     }
@@ -476,11 +646,12 @@ export function StructuredDocumentEditor({
     const staged = saveBufferRef.current.stage({
       editableDocId,
       branchId: activeBranch && !activeBranch.is_default ? activeBranch.id : null,
-      baseRevisionId,
+      baseRevisionId: baseRevisionId!,
       blocks,
       changeSummary: changeSummary.trim() || (activeBranch && !activeBranch.is_default ? "Updated branch draft" : "Updated draft"),
       idempotencyKey: idemKey,
     });
+    const stagedCanonical = serializeStructuredContentCanonical(staged.blocks);
 
     if (typeof navigator !== "undefined" && !navigator.onLine) {
       setSaveState("offline");
@@ -490,6 +661,7 @@ export function StructuredDocumentEditor({
       return;
     }
 
+    saveInFlightRef.current = true;
     setSaveState("saving");
     setStatusMessage(null);
     setConflictInfo(null);
@@ -511,14 +683,21 @@ export function StructuredDocumentEditor({
       saveBufferRef.current.clear();
       setStaleNotice(null);
       setBaseRevisionId(result.revision.id);
-      setChangeSummary("");
       setInspectingRevision(null);
-      setSaveState("saved");
-      setStatusMessage(
-        result.replayed
-          ? `Retry matched already-saved Revision ${result.revision.revision_number} (no duplicate created).`
-          : `Saved as immutable Revision ${result.revision.revision_number}.`,
-      );
+
+      // Only clear dirty state if the user has NOT typed further edits while the save was in flight.
+      const outcome = resolveSaveSuccess({
+        stagedCanonical,
+        latestCanonical: serializeStructuredContentCanonical(blocksRef.current),
+        revisionNumber: result.revision.revision_number,
+        replayed: result.replayed,
+      });
+      lastSavedCanonicalRef.current = outcome.lastSavedCanonical;
+      if (outcome.clearChangeSummary) {
+        setChangeSummary("");
+      }
+      setSaveState(outcome.nextSaveState);
+      setStatusMessage(outcome.statusMessage);
 
       // Refresh document metadata, branches, revision list, and comments (for anchor status).
       const [detail, branchList, revList, commentList] = await Promise.all([
@@ -534,28 +713,35 @@ export function StructuredDocumentEditor({
       setRevisions(revList);
       setComments(commentList);
     } catch (err) {
-      if (err instanceof ApiError && (err.status === 401 || err.status === 403 || err.status === 404)) {
+      const failure = resolveSaveFailure({
+        isApiError: err instanceof ApiError,
+        status: err instanceof ApiError ? err.status : undefined,
+        code: err instanceof ApiError ? err.code : undefined,
+        isOnline: typeof navigator === "undefined" || navigator.onLine,
+      });
+      if (failure.shouldClearBuffer) {
         saveBufferRef.current.clear();
+      }
+      if (failure.shouldRevokeAccess) {
         pendingIdempotencyKeyRef.current = null;
         setRevokedAccess(true);
         setRevokedMessage(
-          err.status === 401
+          err instanceof ApiError && err.status === 401
             ? "Your session ended while saving. Your unsaved edits remain visible on screen only."
             : "Your access was revoked. Your offline edits could not be saved.",
         );
-        setSaveState("error");
+        setSaveState(failure.nextSaveState);
         return;
       }
-      if (err instanceof ApiError && err.status === 409 && err.code === "revision_conflict") {
-        saveBufferRef.current.clear();
+      if (failure.nextSaveState === "conflict") {
         setSaveState("conflict");
-        setConflictInfo(err.conflict ?? null);
+        setConflictInfo(err instanceof ApiError ? (err.conflict ?? null) : null);
         setStatusMessage(
           "Conflict detected: another user saved a newer revision. Your unsaved edits remain preserved in memory below.",
         );
         return;
       }
-      if (!(err instanceof ApiError) || (typeof navigator !== "undefined" && !navigator.onLine)) {
+      if (failure.nextSaveState === "offline") {
         setSaveState("offline");
         setStatusMessage(
           "Network unavailable while saving. Your edits remain buffered in memory with the same idempotency key and will retry safely when reconnected.",
@@ -564,8 +750,10 @@ export function StructuredDocumentEditor({
       }
       setSaveState("error");
       setStatusMessage(
-        `${err.message} Your unsaved changes are still in the editor — you can safely retry.`,
+        `${err instanceof Error ? err.message : "Save failed."} Your unsaved changes are still in the editor — you can safely retry.`,
       );
+    } finally {
+      saveInFlightRef.current = false;
     }
   }, [canEdit, baseRevisionId, blocks, revokedAccess, branches, activeBranchId, editableDocId, changeSummary]);
 
@@ -584,6 +772,37 @@ export function StructuredDocumentEditor({
       });
     }
   }, [realtime.connectionState, revokedAccess, saveState, handleSave]);
+
+  useEffect(() => {
+    function onWindowKeyDown(event: KeyboardEvent) {
+      const target = event.target instanceof Element ? event.target : null;
+      const decision = shouldHandleSaveShortcut({
+        key: event.key,
+        code: event.code,
+        metaKey: event.metaKey,
+        ctrlKey: event.ctrlKey,
+        altKey: event.altKey,
+        isComposing: event.isComposing,
+        defaultPrevented: event.defaultPrevented,
+        targetTagName: target?.tagName ?? null,
+        targetIsContentEditable: target instanceof HTMLElement ? target.isContentEditable : false,
+        targetInsideEditorCanvas: Boolean(target?.closest(".vaidh-tiptap-content")),
+        canEdit,
+        inspectingRevision: Boolean(inspectingRevision),
+        isDirty: isDirtyRef.current,
+        isInFlight: saveInFlightRef.current,
+      });
+      if (!decision.preventDefault) return;
+      event.preventDefault();
+      if (decision.shouldSave) {
+        void handleSave();
+      }
+    }
+    window.addEventListener("keydown", onWindowKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onWindowKeyDown);
+    };
+  }, [canEdit, inspectingRevision, handleSave]);
 
   async function handleSaveAsNewBranch() {
     if (!canEdit || !baseRevisionId || blocks.length === 0 || revokedAccess) return;
@@ -610,6 +829,7 @@ export function StructuredDocumentEditor({
       });
       pendingIdempotencyKeyRef.current = null;
       saveBufferRef.current.clear();
+      lastSavedCanonicalRef.current = serializeStructuredContentCanonical(blocks);
       setConflictInfo(null);
       setStaleNotice(null);
       setInspectingRevision(null);
@@ -777,15 +997,6 @@ export function StructuredDocumentEditor({
     }
   }, [realtime.connectionState]);
 
-  function handleBackClick(e: React.MouseEvent<HTMLAnchorElement>) {
-    if (
-      isDirty &&
-      !window.confirm("You have unsaved changes. Leave the editor and discard them?")
-    ) {
-      e.preventDefault();
-    }
-  }
-
   if (saveState === "loading" && !doc) {
     return (
       <section className="panel">
@@ -807,112 +1018,309 @@ export function StructuredDocumentEditor({
 
   const displayedBlocks = inspectingRevision ? inspectingRevision.content.blocks : blocks;
   const activeBranch = branches.find((b) => b.id === activeBranchId) ?? null;
+  const listNumbers = computeListSequenceNumbers(displayedBlocks);
+  const tiptapSyncKey = `${editableDocId}:${activeBranchId ?? "default"}:${
+    inspectingRevision ? `inspect:${inspectingRevision.id}` : "draft"
+  }:${externalSyncNonce}`;
 
   return (
-    <div className="editor-shell">
-      <div className="panel editor-topbar">
-        <div>
-          <Link
-            href={`/matters/${encodeURIComponent(matterId)}`}
-            onClick={handleBackClick}
-            className="back-link"
-            style={{ marginBottom: "0.35rem" }}
-          >
-            &larr; Back to matter workspace
-          </Link>
-          <h1 className="page-title" style={{ marginBottom: "0.2rem" }}>
-            {doc.title}
-          </h1>
-          <div className="muted-sm">
-            Active branch: <strong>{activeBranch ? activeBranch.name : "main"}</strong>
-            {activeBranch && <> (rev #{activeBranch.head_revision_number})</>}
-            {" "}&middot; Current doc revision: <strong>Rev {doc.current_revision_number}</strong>
+    <div className="editor-shell ed-shell--docfirst">
+      {/* Compact Document Header */}
+      <header className="ed-compact-header" aria-label="Document header and controls">
+        <div className="ed-compact-header-left">
+          <div className="ed-compact-title-row">
+            <h1 className="ed-compact-title" title={doc.title}>
+              {doc.title}
+            </h1>
+            <button
+              type="button"
+              className="ed-branch-trigger"
+              onClick={() => setOpenDrawer((prev) => (prev === "workflows" ? null : "workflows"))}
+              title="Open branches, reviews, and merge workflows"
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <circle cx="6" cy="6" r="2.5" stroke="currentColor" strokeWidth="1.8" />
+                <circle cx="18" cy="6" r="2.5" stroke="currentColor" strokeWidth="1.8" />
+                <circle cx="6" cy="18" r="2.5" stroke="currentColor" strokeWidth="1.8" />
+                <path d="M6 8.5v7M18 8.5c0 4-6 3.5-12 7" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+              </svg>
+              <span>{activeBranch ? activeBranch.name : "main"}</span>
+              <span className="ed-branch-rev">
+                r{activeBranch ? activeBranch.head_revision_number : doc.current_revision_number}
+              </span>
+            </button>
+            {!canEdit && <span className="badge">Read-only</span>}
+          </div>
+
+          <div className="ed-compact-meta">
+            <span
+              className={`ed-live-indicator ed-live-${realtime.connectionState}`}
+              role="status"
+              aria-live="polite"
+              aria-label={`Realtime connection status: ${connectionBadge.label}`}
+            >
+              <span className="ed-live-dot" aria-hidden="true" />
+              <span>{connectionBadge.label.replace("Live: ", "")}</span>
+            </span>
+            <span className="ed-meta-sep" aria-hidden="true">&middot;</span>
+            <span className={stateBadge.cls} role="status" aria-live="polite">
+              {stateBadge.label}
+            </span>
             {doc.source_display_name && (
               <>
-                {" "}
-                &middot; Origin file (unchanged): <strong>{doc.source_display_name}</strong>
-                {doc.source_revision != null ? ` v${doc.source_revision}` : ""}
+                <span className="ed-meta-sep" aria-hidden="true">&middot;</span>
+                <span className="ed-origin-text" title={`Source: ${doc.source_display_name}`}>
+                  Origin: {doc.source_display_name}
+                  {doc.source_revision != null ? ` v${doc.source_revision}` : ""}
+                </span>
               </>
             )}
-            {!canEdit && <> &middot; Read-only role</>}
           </div>
         </div>
 
-        <div className="editor-save-controls">
-          <span
-            className={connectionBadge.cls}
-            role="status"
-            aria-live="polite"
-            aria-label={`Realtime connection status: ${connectionBadge.label}`}
-          >
-            {connectionBadge.label}
-          </span>
-          <span className={stateBadge.cls} role="status" aria-live="polite">
-            {stateBadge.label}
-          </span>
-          {canEdit && !inspectingRevision && (
-            <>
-              <input
-                type="text"
-                value={changeSummary}
-                onChange={(e) => setChangeSummary(e.target.value)}
-                placeholder="Change summary (non-sensitive)"
-                aria-label="Change summary"
-                className="editor-summary-input"
-              />
-              <button
-                type="button"
-                className="btn btn-primary"
-                style={{ width: "auto" }}
-                onClick={() => void handleSave()}
-                disabled={saveState === "saving" || !isDirty}
-              >
-                {saveState === "saving"
-                  ? "Saving..."
-                  : saveState === "error" || saveState === "offline"
-                    ? "Retry save"
-                    : "Save revision"}
-              </button>
-            </>
+        <div className="ed-compact-header-right">
+          {realtime.participants.length > 0 && !revokedAccess && (
+            <div className="ed-presence-compact" aria-label="Active collaborators">
+              {realtime.participants.slice(0, 4).map((p) => {
+                const branchName = branches.find((b) => b.id === p.branch_id)?.name;
+                const roleLabel = p.role.replace("_", " ");
+                const focusLabel = getBlockAnchorLabel(p.focused_block_id, displayedBlocks, listNumbers);
+                const initials = p.full_name
+                  .split(/\s+/)
+                  .filter(Boolean)
+                  .slice(0, 2)
+                  .map((s) => s[0]?.toUpperCase() ?? "")
+                  .join("");
+                return (
+                  <span
+                    key={p.connection_id}
+                    className={`ed-presence-avatar ${p.state === "editing" ? "editing" : "viewing"}`}
+                    title={`${p.full_name} (${roleLabel}) — ${p.state}${branchName ? ` on ${branchName}` : ""}${focusLabel ? ` · ${focusLabel}` : ""}`}
+                  >
+                    {initials || "U"}
+                  </span>
+                );
+              })}
+              {realtime.participants.length > 4 && (
+                <span className="ed-presence-more">+{realtime.participants.length - 4}</span>
+              )}
+            </div>
           )}
-          {inspectingRevision && (
+
+          <button
+            type="button"
+            className={`ed-tool-btn${openDrawer === "workflows" ? " is-active" : ""}`}
+            aria-expanded={openDrawer === "workflows"}
+            onClick={() => setOpenDrawer((prev) => (prev === "workflows" ? null : "workflows"))}
+          >
+            Workflows
+          </button>
+
+          <button
+            type="button"
+            className={`ed-tool-btn${openDrawer === "ai" ? " is-active" : ""}`}
+            aria-expanded={openDrawer === "ai"}
+            onClick={() => setOpenDrawer((prev) => (prev === "ai" ? null : "ai"))}
+          >
+            AI Assistant
+          </button>
+
+          <div className="ed-layout-menu-wrap" ref={layoutPopoverRef}>
+            <button
+              type="button"
+              className={`ed-tool-btn${layoutOpen ? " is-active" : ""}`}
+              aria-expanded={layoutOpen}
+              aria-haspopup="dialog"
+              onClick={() => setLayoutOpen((v) => !v)}
+            >
+              Layout
+            </button>
+            {layoutOpen && (
+              <div
+                className="ed-layout-popover"
+                role="dialog"
+                aria-label="Document page layout settings"
+              >
+                <div className="ed-lp-row">
+                  <label htmlFor="lp-page-size">Page size</label>
+                  <select
+                    id="lp-page-size"
+                    value={layout.pageSize}
+                    onChange={(e) =>
+                      setLayout((prev) => ({ ...prev, pageSize: e.target.value as PageSize }))
+                    }
+                  >
+                    <option value="A4">A4 (210 × 297 mm)</option>
+                    <option value="Letter">Letter (8.5 × 11 in)</option>
+                  </select>
+                </div>
+                <div className="ed-lp-row">
+                  <label htmlFor="lp-font-family">Font</label>
+                  <select
+                    id="lp-font-family"
+                    value={layout.fontFamily}
+                    onChange={(e) =>
+                      setLayout((prev) => ({
+                        ...prev,
+                        fontFamily: e.target.value as DocumentFontFamily,
+                      }))
+                    }
+                  >
+                    <option value="serif">Serif (Legal)</option>
+                    <option value="sans">Sans-serif</option>
+                  </select>
+                </div>
+                <div className="ed-lp-row">
+                  <label htmlFor="lp-font-size">Size</label>
+                  <select
+                    id="lp-font-size"
+                    value={layout.fontSizePt}
+                    onChange={(e) =>
+                      setLayout((prev) => ({
+                        ...prev,
+                        fontSizePt: Number(e.target.value) as DocumentFontSizePt,
+                      }))
+                    }
+                  >
+                    <option value={10}>10 pt</option>
+                    <option value={11}>11 pt</option>
+                    <option value={12}>12 pt</option>
+                  </select>
+                </div>
+                <div className="ed-lp-row">
+                  <label htmlFor="lp-line-height">Line spacing</label>
+                  <select
+                    id="lp-line-height"
+                    value={layout.lineHeight}
+                    onChange={(e) =>
+                      setLayout((prev) => ({ ...prev, lineHeight: Number(e.target.value) }))
+                    }
+                  >
+                    <option value={1.35}>1.35</option>
+                    <option value={1.55}>1.55</option>
+                    <option value={1.75}>1.75</option>
+                    <option value={2}>2.0</option>
+                  </select>
+                </div>
+                <div className="ed-lp-row">
+                  <label htmlFor="lp-para-spacing">Paragraph gap</label>
+                  <select
+                    id="lp-para-spacing"
+                    value={layout.paragraphSpacingEm}
+                    onChange={(e) =>
+                      setLayout((prev) => ({
+                        ...prev,
+                        paragraphSpacingEm: Number(e.target.value),
+                      }))
+                    }
+                  >
+                    <option value={0.45}>Compact</option>
+                    <option value={0.72}>Standard</option>
+                    <option value={1.0}>Relaxed</option>
+                  </select>
+                </div>
+                <div className="ed-lp-divider" />
+                <label className="ed-lp-check">
+                  <input
+                    type="checkbox"
+                    checked={layout.header.enabled}
+                    onChange={(e) =>
+                      setLayout((prev) => ({
+                        ...prev,
+                        header: { ...prev.header, enabled: e.target.checked },
+                      }))
+                    }
+                  />
+                  <span>Print header (title &amp; matter)</span>
+                </label>
+                <label className="ed-lp-check">
+                  <input
+                    type="checkbox"
+                    checked={layout.footer.showPageNumbers}
+                    onChange={(e) =>
+                      setLayout((prev) => ({
+                        ...prev,
+                        footer: { ...prev.footer, showPageNumbers: e.target.checked },
+                      }))
+                    }
+                  />
+                  <span>Page numbers in print footer</span>
+                </label>
+                <div className="ed-lp-row ed-lp-col">
+                  <label htmlFor="lp-conf-label">Header label (optional)</label>
+                  <input
+                    id="lp-conf-label"
+                    type="text"
+                    maxLength={80}
+                    placeholder="e.g. CONFIDENTIAL"
+                    value={layout.header.confidentialityLabel}
+                    onChange={(e) =>
+                      setLayout((prev) => ({
+                        ...prev,
+                        header: { ...prev.header, confidentialityLabel: e.target.value },
+                      }))
+                    }
+                  />
+                </div>
+                <button
+                  type="button"
+                  className="ed-lp-reset"
+                  onClick={() => setLayout(DEFAULT_DOCUMENT_LAYOUT)}
+                >
+                  Reset to A4 defaults
+                </button>
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            className="ed-tool-btn"
+            title="Print or save as PDF"
+            onClick={() => window.print()}
+          >
+            Print / PDF
+          </button>
+
+          {inspectingRevision ? (
             <button
               type="button"
               className="btn btn-secondary btn-sm"
               onClick={() => setInspectingRevision(null)}
             >
-              Return to current draft
+              Return to draft
             </button>
-          )}
-        </div>
-      </div>
-
-      {realtime.participants.length > 0 && !revokedAccess && (
-        <div
-          className="panel"
-          style={{ padding: "0.6rem 1rem", display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}
-          aria-label="Active collaborators"
-        >
-          <span className="muted-sm" style={{ fontWeight: 600 }}>
-            Collaborators ({realtime.participants.length}):
-          </span>
-          {realtime.participants.map((p) => {
-            const branchName = branches.find((b) => b.id === p.branch_id)?.name;
-            const roleLabel = p.role.replace("_", " ");
-            return (
-              <span
-                key={p.connection_id}
-                className={`badge ${p.state === "editing" ? "badge-staged" : ""}`}
-                title={`${p.full_name} (${roleLabel}) — ${p.state}${p.focused_block_id ? ` block ${p.focused_block_id}` : ""}`}
+          ) : canEdit ? (
+            <div className="ed-compact-save-group">
+              <input
+                type="text"
+                value={changeSummary}
+                onChange={(e) => setChangeSummary(e.target.value)}
+                placeholder="Revision note…"
+                aria-label="Change summary"
+                className="ed-compact-summary-input"
+              />
+              <button
+                type="button"
+                className="btn btn-primary btn-inline btn-sm"
+                onClick={() => void handleSave()}
+                disabled={saveState === "saving" || !isDirty}
               >
-                {p.full_name} ({roleLabel}) &middot; {p.state}
-                {branchName ? ` on ${branchName}` : ""}
-                {p.state === "editing" && p.focused_block_id ? ` (${p.focused_block_id})` : ""}
-              </span>
-            );
-          })}
+                {saveState === "saving" ? (
+                  <>
+                    <span className="spinner" aria-hidden="true" />
+                    <span>Saving…</span>
+                  </>
+                ) : saveState === "error" || saveState === "offline" ? (
+                  "Retry save"
+                ) : (
+                  "Save revision"
+                )}
+              </button>
+            </div>
+          ) : null}
         </div>
-      )}
+      </header>
 
       {revokedAccess && revokedMessage && (
         <div className="alert-error" role="alert">
@@ -961,32 +1369,6 @@ export function StructuredDocumentEditor({
           </div>
         </div>
       )}
-
-      <BranchReviewMergePanel
-        editableDocId={editableDocId}
-        branches={branches}
-        activeBranchId={activeBranchId}
-        allRevisions={revisions}
-        canBranch={Boolean(doc.permissions.can_branch)}
-        canRequestReview={Boolean(doc.permissions.can_request_review)}
-        canComment={canComment}
-        canApprove={Boolean(doc.permissions.can_approve)}
-        canMerge={Boolean(doc.permissions.can_merge)}
-        onSelectBranch={(bid) => void handleSelectBranch(bid)}
-        onRefreshAll={loadAll}
-        refreshTick={reviewRefreshTick}
-      />
-
-      <AIAssistantPanel
-        matterId={matterId}
-        editableDocId={editableDocId}
-        activeBranchId={activeBranchId}
-        currentRevisionId={baseRevisionId}
-        blocks={blocks}
-        sourceDocs={matterSourceDocs}
-        canEdit={canEdit}
-        onRefreshAll={loadAll}
-      />
 
       {statusMessage && (
         <div
@@ -1043,15 +1425,17 @@ export function StructuredDocumentEditor({
       )}
 
       {inspectingRevision && (
-        <div className="panel" style={{ background: "#f8fafc", borderColor: "#cbd5e1" }}>
+        <div className="panel ed-inspect-banner" role="status">
           <div className="workspace-header">
             <div>
-              <strong>
-                Inspecting immutable Revision {inspectingRevision.revision_number}
-              </strong>{" "}
-              <span className="badge">
-                {inspectingRevision.is_current ? "current" : "read-only snapshot"}
-              </span>
+              <div className="ed-inspect-title">
+                <strong>
+                  Inspecting immutable Revision {inspectingRevision.revision_number}
+                </strong>{" "}
+                <span className="badge badge-accent">
+                  {inspectingRevision.is_current ? "current" : "read-only snapshot"}
+                </span>
+              </div>
               <div className="muted-sm">
                 Author: {inspectingRevision.author_name ?? "Unknown"} &middot;{" "}
                 {new Date(inspectingRevision.created_at).toLocaleString()} &middot; SHA-256:{" "}
@@ -1069,110 +1453,207 @@ export function StructuredDocumentEditor({
         </div>
       )}
 
-      <div className="editor-layout">
-        <div className="panel editor-canvas">
-          {displayedBlocks.map((block, index) => (
-            <div key={block.block_id} className="editor-block">
-              <div className="editor-block-toolbar">
-                <span className="muted-sm">
-                  <code>{block.block_id}</code> &middot; {blockKindLabel(block.kind)}
-                </span>
-
-                {canEdit && !inspectingRevision && (
-                  <div className="row-actions">
-                    <select
-                      aria-label={`Block type for ${block.block_id}`}
-                      value={block.kind}
-                      onChange={(e) =>
-                        updateBlockKind(block.block_id, e.target.value as EditorBlockKind)
-                      }
-                      className="move-select"
+      {/* Main Document-First Workspace */}
+      <div className="editor-layout ed-workspace-layout">
+        <div ref={canvasSectionRef} className="editor-main-column ed-paper-stage">
+          {USE_TIPTAP_EDITOR ? (
+            <DocumentEditorCanvas
+              blocks={displayedBlocks}
+              externalSyncKey={tiptapSyncKey}
+              editable={canEdit && !inspectingRevision}
+              layout={layout}
+              documentTitle={doc.title}
+              matterReference={matterId}
+              firmName={firmName}
+              onChange={handleTiptapChange}
+              onFocusBlockChange={setFocusedBlockId}
+              onSaveShortcut={() => {
+                if (canEdit && !inspectingRevision && isDirty) {
+                  void handleSave();
+                }
+              }}
+            />
+          ) : (
+          <article className="ed-paper-sheet" aria-label="Document content">
+            {displayedBlocks.map((block, index) => {
+              const listNumber = listNumbers.get(block.block_id) ?? 1;
+              const level = block.kind === "heading" ? block.level ?? 2 : null;
+              return (
+                <div
+                  key={block.block_id}
+                  className="ed-flow-block"
+                  data-kind={block.kind}
+                  data-level={level ?? undefined}
+                >
+                  {canEdit && !inspectingRevision && (
+                    <div
+                      className="ed-flow-controls"
+                      role="toolbar"
+                      aria-label={`Formatting and actions for ${blockKindLabel(block.kind).toLowerCase()} ${index + 1}`}
                     >
-                      <option value="heading">Heading</option>
-                      <option value="paragraph">Paragraph</option>
-                      <option value="bullet_item">Bullet item</option>
-                      <option value="numbered_item">Numbered item</option>
-                    </select>
-                    {block.kind === "heading" && (
                       <select
-                        aria-label={`Heading level for ${block.block_id}`}
-                        value={block.level ?? 2}
-                        onChange={(e) => updateBlockLevel(block.block_id, Number(e.target.value))}
-                        className="move-select"
+                        aria-label={`Block type for section ${index + 1}`}
+                        value={block.kind}
+                        onChange={(e) =>
+                          updateBlockKind(block.block_id, e.target.value as EditorBlockKind)
+                        }
+                        className="ed-ctrl-select"
                       >
-                        <option value={1}>H1</option>
-                        <option value={2}>H2</option>
-                        <option value={3}>H3</option>
+                        <option value="heading">Heading</option>
+                        <option value="paragraph">Paragraph</option>
+                        <option value="bullet_item">Bullet</option>
+                        <option value="numbered_item">Numbered</option>
                       </select>
-                    )}
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => moveBlock(index, -1)}
-                      disabled={index === 0}
-                    >
-                      Up
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => moveBlock(index, 1)}
-                      disabled={index === displayedBlocks.length - 1}
-                    >
-                      Down
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => addBlockAfter(index, "paragraph")}
-                    >
-                      + Block
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => removeBlock(block.block_id)}
-                      disabled={displayedBlocks.length <= 1}
-                    >
-                      Remove
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              {inspectingRevision || !canEdit ? (
-                <div className={`block-readonly block-${block.kind}`}>
-                  {block.kind === "bullet_item" && <span className="list-marker">&bull;</span>}
-                  {block.kind === "numbered_item" && (
-                    <span className="list-marker">{index + 1}.</span>
+                      {block.kind === "heading" && (
+                        <select
+                          aria-label={`Heading level for section ${index + 1}`}
+                          value={block.level ?? 2}
+                          onChange={(e) => updateBlockLevel(block.block_id, Number(e.target.value))}
+                          className="ed-ctrl-select ed-ctrl-level"
+                        >
+                          <option value={1}>H1</option>
+                          <option value={2}>H2</option>
+                          <option value={3}>H3</option>
+                        </select>
+                      )}
+                      <span className="ed-ctrl-divider" aria-hidden="true" />
+                      <button
+                        type="button"
+                        className="ed-ctrl-btn"
+                        title="Move up"
+                        aria-label="Move section up"
+                        onClick={() => moveBlock(index, -1)}
+                        disabled={index === 0}
+                      >
+                        &uarr;
+                      </button>
+                      <button
+                        type="button"
+                        className="ed-ctrl-btn"
+                        title="Move down"
+                        aria-label="Move section down"
+                        onClick={() => moveBlock(index, 1)}
+                        disabled={index === displayedBlocks.length - 1}
+                      >
+                        &darr;
+                      </button>
+                      <button
+                        type="button"
+                        className="ed-ctrl-btn"
+                        title="Insert paragraph below"
+                        aria-label="Insert paragraph below"
+                        onClick={() => addBlockAfter(index, "paragraph")}
+                      >
+                        +
+                      </button>
+                      <button
+                        type="button"
+                        className="ed-ctrl-btn ed-ctrl-danger"
+                        title="Remove section"
+                        aria-label="Remove section"
+                        onClick={() => removeBlock(block.block_id)}
+                        disabled={displayedBlocks.length <= 1}
+                      >
+                        &times;
+                      </button>
+                    </div>
                   )}
-                  <span>{block.text || <em className="muted-sm">(empty)</em>}</span>
+
+                  {inspectingRevision || !canEdit ? (
+                    <div
+                      className={`ed-flow-readonly ed-flow-${block.kind}${
+                        level ? ` ed-flow-h${level}` : ""
+                      }`}
+                    >
+                      {block.kind === "bullet_item" && (
+                        <span className="ed-list-marker" aria-hidden="true">&bull;</span>
+                      )}
+                      {block.kind === "numbered_item" && (
+                        <span className="ed-list-marker" aria-hidden="true">{listNumber}.</span>
+                      )}
+                      <span>
+                        {block.runs && block.runs.length > 0
+                          ? block.runs.map((run, rIdx) => {
+                              if (run.bold && run.italic) {
+                                return (
+                                  <strong key={rIdx}>
+                                    <em>{run.text}</em>
+                                  </strong>
+                                );
+                              }
+                              if (run.bold) return <strong key={rIdx}>{run.text}</strong>;
+                              if (run.italic) return <em key={rIdx}>{run.text}</em>;
+                              return <span key={rIdx}>{run.text}</span>;
+                            })
+                          : block.text || <em className="muted-sm">(empty)</em>}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="ed-flow-edit-row">
+                      {block.kind === "bullet_item" && (
+                        <span className="ed-list-marker" aria-hidden="true">&bull;</span>
+                      )}
+                      {block.kind === "numbered_item" && (
+                        <span className="ed-list-marker" aria-hidden="true">{listNumber}.</span>
+                      )}
+                      <textarea
+                        className={`ed-flow-input ed-flow-${block.kind}${
+                          level ? ` ed-flow-h${level}` : ""
+                        }`}
+                        value={block.text}
+                        onFocus={() => setFocusedBlockId(block.block_id)}
+                        onBlur={() =>
+                          setFocusedBlockId((prev) => (prev === block.block_id ? null : prev))
+                        }
+                        onChange={(e) => updateBlockText(block.block_id, e.target.value)}
+                        rows={
+                          block.kind === "heading"
+                            ? 1
+                            : Math.max(1, Math.ceil(block.text.length / 78))
+                        }
+                        aria-label={`${blockKindLabel(block.kind)} ${index + 1}`}
+                        placeholder={
+                          block.kind === "heading"
+                            ? "Section heading…"
+                            : "Start writing…"
+                        }
+                      />
+                    </div>
+                  )}
                 </div>
-              ) : (
-                <textarea
-                  className={`block-input block-input-${block.kind}`}
-                  value={block.text}
-                  onFocus={() => setFocusedBlockId(block.block_id)}
-                  onBlur={() =>
-                    setFocusedBlockId((prev) => (prev === block.block_id ? null : prev))
-                  }
-                  onChange={(e) => updateBlockText(block.block_id, e.target.value)}
-                  rows={block.kind === "heading" ? 1 : Math.max(2, Math.ceil(block.text.length / 90))}
-                  placeholder={`Enter ${blockKindLabel(block.kind).toLowerCase()} text...`}
-                />
-              )}
-            </div>
-          ))}
+              );
+            })}
+
+            {canEdit && !inspectingRevision && (
+              <div className="ed-paper-footer">
+                <button
+                  type="button"
+                  className="ed-add-end-btn"
+                  onClick={() => addBlockAfter(displayedBlocks.length - 1, "paragraph")}
+                >
+                  + Add paragraph
+                </button>
+                <button
+                  type="button"
+                  className="ed-add-end-btn"
+                  onClick={() => addBlockAfter(displayedBlocks.length - 1, "heading")}
+                >
+                  + Add heading
+                </button>
+              </div>
+            )}
+          </article>
+          )}
         </div>
 
-        <aside className="panel editor-sidebar">
+        <aside ref={sidePanelRef} className="panel editor-sidebar ed-inspector">
           <div className="sidebar-tabs" role="tablist">
             <button
               type="button"
               role="tab"
               aria-selected={activeTab === "history"}
               className={`sidebar-tab ${activeTab === "history" ? "active" : ""}`}
-              onClick={() => setActiveTab("history")}
+              onClick={() => selectPanelTab("history")}
             >
               History ({revisions.length})
             </button>
@@ -1181,7 +1662,7 @@ export function StructuredDocumentEditor({
               role="tab"
               aria-selected={activeTab === "comments"}
               className={`sidebar-tab ${activeTab === "comments" ? "active" : ""}`}
-              onClick={() => setActiveTab("comments")}
+              onClick={() => selectPanelTab("comments")}
             >
               Comments ({comments.length})
             </button>
@@ -1190,7 +1671,7 @@ export function StructuredDocumentEditor({
               role="tab"
               aria-selected={activeTab === "references"}
               className={`sidebar-tab ${activeTab === "references" ? "active" : ""}`}
-              onClick={() => setActiveTab("references")}
+              onClick={() => selectPanelTab("references")}
             >
               Refs ({references.length})
             </button>
@@ -1239,12 +1720,12 @@ export function StructuredDocumentEditor({
                     value={commentBlockId}
                     onChange={(e) => setCommentBlockId(e.target.value)}
                     className="move-select"
-                    aria-label="Anchor comment to block"
+                    aria-label="Anchor comment to section"
                   >
                     <option value="">Whole document</option>
-                    {displayedBlocks.map((b) => (
+                    {displayedBlocks.map((b, idx) => (
                       <option key={b.block_id} value={b.block_id}>
-                        {b.block_id} ({blockKindLabel(b.kind)})
+                        {getBlockDisplayLabel(b, idx, { listNumber: listNumbers.get(b.block_id) })}
                       </option>
                     ))}
                   </select>
@@ -1268,34 +1749,37 @@ export function StructuredDocumentEditor({
               {comments.length === 0 ? (
                 <p className="muted-sm">No comments yet.</p>
               ) : (
-                comments.map((c) => (
-                  <div key={c.id} className="sidebar-card">
-                    <div className="workspace-header">
-                      <strong>{c.author_name ?? "Unknown"}</strong>
-                      <span className="badge">{c.status}</span>
-                    </div>
-                    <div className="muted-sm">
-                      Rev {c.revision_number ?? "?"}
-                      {c.block_id ? ` · ${c.block_id}` : ""}
-                      {!c.anchor_present_in_current && (
-                        <>
-                          {" "}
-                          <span className="badge badge-conflict">anchor removed</span>
-                        </>
+                comments.map((c) => {
+                  const anchorLabel = getBlockAnchorLabel(c.block_id, displayedBlocks, listNumbers);
+                  return (
+                    <div key={c.id} className="sidebar-card">
+                      <div className="workspace-header">
+                        <strong>{c.author_name ?? "Unknown"}</strong>
+                        <span className="badge">{c.status}</span>
+                      </div>
+                      <div className="muted-sm">
+                        Rev {c.revision_number ?? "?"}
+                        {anchorLabel ? ` · ${anchorLabel}` : ""}
+                        {!c.anchor_present_in_current && (
+                          <>
+                            {" "}
+                            <span className="badge badge-conflict">anchor removed</span>
+                          </>
+                        )}
+                      </div>
+                      <p style={{ margin: "0.4rem 0", fontSize: "0.875rem" }}>{c.body}</p>
+                      {canComment && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => handleToggleComment(c)}
+                        >
+                          {c.status === "open" ? "Resolve" : "Reopen"}
+                        </button>
                       )}
                     </div>
-                    <p style={{ margin: "0.4rem 0", fontSize: "0.875rem" }}>{c.body}</p>
-                    {canComment && (
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        onClick={() => handleToggleComment(c)}
-                      >
-                        {c.status === "open" ? "Resolve" : "Reopen"}
-                      </button>
-                    )}
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           )}
@@ -1321,12 +1805,12 @@ export function StructuredDocumentEditor({
                     value={refBlockId}
                     onChange={(e) => setRefBlockId(e.target.value)}
                     className="move-select"
-                    aria-label="Target block"
+                    aria-label="Target section"
                   >
                     <option value="">Whole document</option>
-                    {displayedBlocks.map((b) => (
+                    {displayedBlocks.map((b, idx) => (
                       <option key={b.block_id} value={b.block_id}>
-                        {b.block_id} ({blockKindLabel(b.kind)})
+                        {getBlockDisplayLabel(b, idx, { listNumber: listNumbers.get(b.block_id) })}
                       </option>
                     ))}
                   </select>
@@ -1359,48 +1843,130 @@ export function StructuredDocumentEditor({
               {references.length === 0 ? (
                 <p className="muted-sm">No linked source references yet.</p>
               ) : (
-                references.map((r) => (
-                  <div key={r.id} className="sidebar-card">
-                    <strong>{r.source_display_name}</strong>
-                    <div className="muted-sm">
-                      {r.source_location || "Source file"}
-                      {r.block_id ? ` · linked to ${r.block_id}` : ""}
-                      {r.revision_number != null ? ` · Rev ${r.revision_number}` : ""}
-                    </div>
-                    {r.note && (
-                      <p style={{ margin: "0.35rem 0", fontSize: "0.85rem" }}>{r.note}</p>
-                    )}
-                    <div className="row-actions" style={{ marginTop: "0.4rem" }}>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        onClick={() =>
-                          setPreviewTarget({
-                            id: r.source_document_id,
-                            display_name: r.source_display_name,
-                            detected_file_type: r.source_file_type,
-                          })
-                        }
-                      >
-                        Preview source
-                      </button>
-                      {canEdit && (
+                references.map((r) => {
+                  const anchorLabel = getBlockAnchorLabel(r.block_id, displayedBlocks, listNumbers);
+                  return (
+                    <div key={r.id} className="sidebar-card">
+                      <strong>{r.source_display_name}</strong>
+                      <div className="muted-sm">
+                        {r.source_location || "Source file"}
+                        {anchorLabel ? ` · ${anchorLabel}` : ""}
+                        {r.revision_number != null ? ` · Rev ${r.revision_number}` : ""}
+                      </div>
+                      {r.note && (
+                        <p style={{ margin: "0.35rem 0", fontSize: "0.85rem" }}>{r.note}</p>
+                      )}
+                      <div className="row-actions" style={{ marginTop: "0.4rem" }}>
                         <button
                           type="button"
                           className="btn btn-secondary btn-sm"
-                          onClick={() => handleDeleteReference(r.id)}
+                          onClick={() =>
+                            setPreviewTarget({
+                              id: r.source_document_id,
+                              display_name: r.source_display_name,
+                              detected_file_type: r.source_file_type,
+                            })
+                          }
                         >
-                          Remove
+                          Preview source
                         </button>
-                      )}
+                        {canEdit && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={() => handleDeleteReference(r.id)}
+                          >
+                            Remove
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           )}
         </aside>
       </div>
+
+      {/* Contextual Slide-Over Drawer for Workflows & AI Assistant */}
+      {openDrawer && (
+        <div
+          className="ed-drawer-backdrop"
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setOpenDrawer(null);
+          }}
+        >
+          <div
+            className="ed-drawer"
+            role="dialog"
+            aria-modal="true"
+            aria-label={
+              openDrawer === "workflows"
+                ? "Branches, reviews, and three-way merge"
+                : "AI Legal Document Assistant"
+            }
+          >
+            <div className="ed-drawer-header">
+              <div>
+                <h2 className="ed-drawer-title">
+                  {openDrawer === "workflows"
+                    ? "Branches, Reviews & Merge"
+                    : "AI Legal Document Assistant"}
+                </h2>
+                <p className="ed-drawer-subtitle">
+                  {openDrawer === "workflows"
+                    ? "Isolate drafts, submit for partner review, and resolve three-way merges."
+                    : "Local deterministic engine — zero external calls; human acceptance required."}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-subtle btn-sm"
+                aria-label="Close drawer"
+                onClick={() => setOpenDrawer(null)}
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="ed-drawer-body">
+              {openDrawer === "workflows" && (
+                <BranchReviewMergePanel
+                  embedded
+                  editableDocId={editableDocId}
+                  branches={branches}
+                  activeBranchId={activeBranchId}
+                  allRevisions={revisions}
+                  canBranch={Boolean(doc.permissions.can_branch)}
+                  canRequestReview={Boolean(doc.permissions.can_request_review)}
+                  canComment={canComment}
+                  canApprove={Boolean(doc.permissions.can_approve)}
+                  canMerge={Boolean(doc.permissions.can_merge)}
+                  onSelectBranch={(bid) => void handleSelectBranch(bid)}
+                  onRefreshAll={loadAll}
+                  refreshTick={reviewRefreshTick}
+                />
+              )}
+
+              {openDrawer === "ai" && (
+                <AIAssistantPanel
+                  embedded
+                  matterId={matterId}
+                  editableDocId={editableDocId}
+                  activeBranchId={activeBranchId}
+                  currentRevisionId={baseRevisionId}
+                  blocks={blocks}
+                  sourceDocs={matterSourceDocs}
+                  canEdit={canEdit}
+                  onRefreshAll={loadAll}
+                />
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {previewTarget && (
         <DocumentPreviewModal
