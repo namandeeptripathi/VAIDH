@@ -9,6 +9,7 @@ import { EditableDocumentsPanel } from "@/components/EditableDocumentsPanel";
 import { MatterMembersPanel } from "@/components/MatterMembersPanel";
 import { StatusPanel } from "@/components/StatusPanel";
 import { VaidhMark } from "@/components/VaidhMark";
+import { userNeedsOnboarding } from "@/lib/accountFlows";
 import { formatLabel } from "@/lib/format";
 import { ApiError, api } from "@/lib/api";
 import type { MatterDetail, MatterMemberItem, UserSummary } from "@/lib/types";
@@ -93,6 +94,10 @@ export default function MatterDetailPage() {
       try {
         const currentUser = await api.me();
         if (!active) return;
+        if (userNeedsOnboarding(currentUser)) {
+          router.replace("/onboarding");
+          return;
+        }
         setUser(currentUser);
 
         const [detail, memberList] = await Promise.all([

@@ -23,7 +23,7 @@ from app.seed import seed_database
 from app.services.extraction import extract_text_from_bytes
 from app.services.storage import EncryptedFileStorage
 from app.services.validation import validate_upload_bytes
-from tests.conftest import login_as
+from tests.conftest import attach_csrf_propagation, login_as
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 SOURCES_DIR = Path(__file__).resolve().parents[2] / "sample_data" / "sources"
@@ -183,6 +183,7 @@ def test_genuine_0002_to_0003_upgrade_removes_plaintext_and_preserves_search_and
         app.dependency_overrides[get_db] = lambda: db
         app.dependency_overrides[get_storage] = lambda: storage
         with TestClient(app) as client:
+            attach_csrf_propagation(client)
             # Maya: finds Aravali content & previews PDF; blocked from Malabar.
             login_as(client, "maya@mehtarao.example")
             r_aravali = client.get("/api/v1/search?q=Vindhya Analytics")

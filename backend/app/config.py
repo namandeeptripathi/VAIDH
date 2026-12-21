@@ -42,6 +42,10 @@ class Settings(BaseSettings):
     # Rate-limiting defaults (in-memory single-process sliding window; see docs).
     login_rate_limit_attempts: int = 5
     login_rate_limit_window_seconds: int = 300
+    register_rate_limit_attempts: int = 10
+    register_rate_limit_window_seconds: int = 900
+    workspace_create_rate_limit_attempts: int = 10
+    workspace_create_rate_limit_window_seconds: int = 300
     invitation_create_rate_limit_attempts: int = 20
     invitation_create_rate_limit_window_seconds: int = 300
     invitation_accept_rate_limit_attempts: int = 10

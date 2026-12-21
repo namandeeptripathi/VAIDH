@@ -6,16 +6,19 @@ from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 import json
 from pathlib import Path
+import re
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.db import get_db
 from app.models.identity import Firm, FirmMembership, User, UserSession
 from app.schemas.auth import (
+    CsrfTokenResponse,
     FirmSummary,
     LoginRequest,
     LoginResponse,
@@ -23,15 +26,19 @@ from app.schemas.auth import (
     PasswordResetConfirmRequest,
     PasswordResetRequest,
     PasswordResetResponse,
+    RegisterRequest,
     UserSummary,
 )
 from app.security.audit import record_audit_event
 from app.security.auth import get_current_user, get_session_from_request
+from app.security.csrf import CSRF_HEADER_NAME, derive_csrf_token
 from app.security.password_reset import consume_password_reset_token, issue_password_reset_token
-from app.security.passwords import hash_password, verify_password
+from app.security.passwords import hash_password, validate_password_strength, verify_password
 from app.security.rate_limit import get_rate_limiter
 from app.security.tokens import generate_token, hash_token
 from app.realtime.hub import get_realtime_hub
+
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 # Precomputed dummy Argon2id hash to equalize timing when a user does not exist or is blocked.
@@ -80,7 +87,7 @@ def _is_demo_account(user: User | None, email: str, seed_data_path: str) -> bool
     return email in demo_emails
 
 
-def _build_user_summary(db: Session, user: User) -> UserSummary:
+def build_user_summary(db: Session, user: User) -> UserSummary:
     stmt = (
         select(Firm.id, Firm.name, FirmMembership.role)
         .join(FirmMembership, FirmMembership.firm_id == Firm.id)
@@ -88,11 +95,176 @@ def _build_user_summary(db: Session, user: User) -> UserSummary:
         .order_by(Firm.id)
     )
     firms = [FirmSummary(id=fid, name=fname, role=role) for fid, fname, role in db.execute(stmt).all()]
-    return UserSummary(id=user.id, email=user.email, full_name=user.full_name, firms=firms)
+    return UserSummary(
+        id=user.id,
+        email=user.email,
+        full_name=user.full_name,
+        firms=firms,
+        needs_onboarding=len(firms) == 0,
+    )
+
+
+def _set_session_cookie(response: Response, raw_token: str, settings: Settings) -> None:
+    response.set_cookie(
+        key=settings.session_cookie_name,
+        value=raw_token,
+        httponly=True,
+        secure=settings.session_cookie_secure,
+        samesite=settings.session_cookie_samesite,
+        max_age=settings.session_ttl_hours * 3600,
+        path="/",
+    )
+
+
+def _clear_session_cookie(response: Response, settings: Settings) -> None:
+    response.delete_cookie(
+        key=settings.session_cookie_name,
+        path="/",
+        httponly=True,
+        secure=settings.session_cookie_secure,
+        samesite=settings.session_cookie_samesite,
+    )
+
+
+def _normalize_email(raw_email: str) -> str:
+    return raw_email.strip().lower()
+
+
+def _is_valid_email(email: str) -> bool:
+    return 3 <= len(email) <= 255 and bool(_EMAIL_RE.match(email))
 
 
 def _client_ip(request: Request) -> str:
     return request.client.host if request.client and request.client.host else "unknown"
+
+
+@router.post("/register", response_model=LoginResponse, status_code=status.HTTP_201_CREATED)
+def register(
+    payload: RegisterRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+) -> LoginResponse:
+    settings = get_settings()
+    ip = _client_ip(request)
+    limiter = get_rate_limiter()
+    rl_key = f"auth.register:{ip}"
+
+    allowed, retry_after = limiter.consume(
+        rl_key,
+        max_attempts=settings.register_rate_limit_attempts,
+        window_seconds=settings.register_rate_limit_window_seconds,
+    )
+    if not allowed:
+        record_audit_event(
+            db,
+            actor_user_id=None,
+            action="auth.register",
+            outcome="denied",
+            metadata={"reason": "rate_limited"},
+        )
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many registration attempts. Please try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    full_name = " ".join(payload.full_name.strip().split())
+    if len(full_name) < 2:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "invalid_full_name", "message": "Full name must be at least 2 characters."},
+        )
+
+    email = _normalize_email(payload.email)
+    if not _is_valid_email(email):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "invalid_email", "message": "Enter a valid email address."},
+        )
+
+    pw_error = validate_password_strength(payload.password, email=email)
+    if pw_error is not None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "weak_password", "message": pw_error},
+        )
+
+    if payload.password != payload.password_confirm:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "password_mismatch", "message": "Passwords do not match."},
+        )
+
+    # Reject demo emails and duplicate accounts with a single non-leaking conflict response.
+    existing = db.scalar(select(User).where(User.email == email))
+    if existing is not None or _is_demo_account(None, email, settings.seed_data_path):
+        record_audit_event(
+            db,
+            actor_user_id=None,
+            action="auth.register",
+            outcome="failed",
+            metadata={"reason": "email_unavailable"},
+        )
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "email_unavailable",
+                "message": "An account could not be created with this email address.",
+            },
+        )
+
+    raw_token = generate_token(32)
+    token_hash = hash_token(raw_token)
+    expires_at = datetime.now(timezone.utc) + timedelta(hours=settings.session_ttl_hours)
+
+    user = User(
+        id=str(uuid.uuid4()),
+        email=email,
+        full_name=full_name,
+        password_hash=hash_password(payload.password),
+        is_active=True,
+    )
+    session_obj = UserSession(
+        id=str(uuid.uuid4()),
+        user_id=user.id,
+        token_hash=token_hash,
+        expires_at=expires_at,
+    )
+
+    try:
+        db.add(user)
+        db.flush()
+        db.add(session_obj)
+        record_audit_event(
+            db,
+            actor_user_id=user.id,
+            action="auth.register",
+            outcome="succeeded",
+            target_type="user",
+            target_id=user.id,
+        )
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "email_unavailable",
+                "message": "An account could not be created with this email address.",
+            },
+        )
+    except Exception:
+        db.rollback()
+        raise
+
+    csrf_token = derive_csrf_token(session_obj.token_hash)
+    _set_session_cookie(response, raw_token, settings)
+    response.headers[CSRF_HEADER_NAME] = csrf_token
+    response.headers["Cache-Control"] = "no-store"
+    return LoginResponse(user=build_user_summary(db, user), csrf_token=csrf_token)
 
 
 @router.post("/login", response_model=LoginResponse)
@@ -198,16 +370,11 @@ def login(
     )
     db.commit()
 
-    response.set_cookie(
-        key=settings.session_cookie_name,
-        value=raw_token,
-        httponly=True,
-        secure=settings.session_cookie_secure,
-        samesite=settings.session_cookie_samesite,
-        max_age=settings.session_ttl_hours * 3600,
-        path="/",
-    )
-    return LoginResponse(user=_build_user_summary(db, user))
+    csrf_token = derive_csrf_token(session_obj.token_hash)
+    _set_session_cookie(response, raw_token, settings)
+    response.headers[CSRF_HEADER_NAME] = csrf_token
+    response.headers["Cache-Control"] = "no-store"
+    return LoginResponse(user=build_user_summary(db, user), csrf_token=csrf_token)
 
 
 @router.post("/logout", response_model=LogoutResponse)
@@ -229,19 +396,43 @@ def logout(request: Request, response: Response, db: Session = Depends(get_db)) 
         db.commit()
         get_realtime_hub().disconnect_session(revoked_session_id, reason="session_revoked")
 
-    response.delete_cookie(
-        key=settings.session_cookie_name,
-        path="/",
-        httponly=True,
-        secure=settings.session_cookie_secure,
-        samesite=settings.session_cookie_samesite,
-    )
+    _clear_session_cookie(response, settings)
+    response.headers["Cache-Control"] = "no-store"
     return LogoutResponse(status="logged_out")
 
 
+@router.get("/csrf", response_model=CsrfTokenResponse)
+def get_csrf_token(
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+) -> CsrfTokenResponse:
+    current = get_session_from_request(request, db)
+    if not current:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required.",
+        )
+    session_obj, _user = current
+    csrf_token = derive_csrf_token(session_obj.token_hash)
+    response.headers[CSRF_HEADER_NAME] = csrf_token
+    response.headers["Cache-Control"] = "no-store"
+    return CsrfTokenResponse(csrf_token=csrf_token)
+
+
 @router.get("/me", response_model=UserSummary)
-def get_me(user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> UserSummary:
-    return _build_user_summary(db, user)
+def get_me(
+    request: Request,
+    response: Response,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> UserSummary:
+    current = get_session_from_request(request, db)
+    if current:
+        session_obj, _ = current
+        response.headers[CSRF_HEADER_NAME] = derive_csrf_token(session_obj.token_hash)
+    response.headers["Cache-Control"] = "no-store"
+    return build_user_summary(db, user)
 
 
 @router.post(

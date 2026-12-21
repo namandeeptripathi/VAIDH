@@ -12,6 +12,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { LegalWorkspaceScene } from "@/components/LegalWorkspaceScene";
 import { VaidhMark } from "@/components/VaidhMark";
+import { getPostAuthRoute } from "@/lib/accountFlows";
 import { ApiError, api } from "@/lib/api";
 
 /**
@@ -148,7 +149,7 @@ export default function LoginPage() {
     };
   }, []);
 
-  function startWelcomeTransition(userFullName: string) {
+  function startWelcomeTransition(userFullName: string, targetRoute: string) {
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const timing = reduced ? TIMING.reduced : TIMING.full;
 
@@ -174,7 +175,7 @@ export default function LoginPage() {
 
     schedule(timing.leaving + timing.welcome + timing.handoff, () => {
       if (aliveRef.current) {
-        router.replace("/dashboard");
+        router.replace(targetRoute);
       }
     });
   }
@@ -195,7 +196,7 @@ export default function LoginPage() {
         return;
       }
       setStatus("success");
-      startWelcomeTransition(response.user.full_name);
+      startWelcomeTransition(response.user.full_name, getPostAuthRoute(response.user));
     } catch (err) {
       if (!aliveRef.current) {
         return;
@@ -471,7 +472,18 @@ export default function LoginPage() {
                         </span>
                       </p>
 
-                      <p className="muted-sm vl-rise" style={{ ...cssVars({ "--d": "1.7s" }), marginTop: "0.75rem", textAlign: "center" }}>
+                      <p
+                        className="muted-sm vl-rise"
+                        style={{
+                          ...cssVars({ "--d": "1.7s" }),
+                          marginTop: "0.75rem",
+                          display: "flex",
+                          justifyContent: "space-between",
+                          gap: "0.75rem",
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <Link href="/register">Create an account</Link>
                         <Link href="/forgot-password">Forgot password?</Link>
                       </p>
                     </form>

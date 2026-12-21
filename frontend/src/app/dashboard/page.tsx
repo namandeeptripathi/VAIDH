@@ -6,6 +6,7 @@ import { DashboardSidebar } from "@/components/DashboardSidebar";
 import { MattersSection } from "@/components/MattersSection";
 import { StatusPanel } from "@/components/StatusPanel";
 import { VaidhMark } from "@/components/VaidhMark";
+import { userNeedsOnboarding } from "@/lib/accountFlows";
 import { formatLabel } from "@/lib/format";
 import { ApiError, api } from "@/lib/api";
 import type { MatterSummary, UserSummary } from "@/lib/types";
@@ -59,6 +60,10 @@ export default function DashboardPage() {
     setError(null);
     try {
       const currentUser = await api.me();
+      if (userNeedsOnboarding(currentUser)) {
+        router.replace("/onboarding");
+        return;
+      }
       const authorizedMatters = await api.listMatters();
       setUser(currentUser);
       setMatters(authorizedMatters);

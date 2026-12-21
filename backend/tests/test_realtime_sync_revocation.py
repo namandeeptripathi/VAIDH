@@ -24,7 +24,7 @@ from app.realtime.schemas import (
     WS_CLOSE_UNAUTHORIZED,
 )
 from app.services.storage import EncryptedFileStorage
-from tests.conftest import login_as
+from tests.conftest import attach_csrf_propagation, login_as
 
 SAHYADRI = "A-ACQ-001"
 MAYA = "maya@mehtarao.example"  # partner
@@ -52,7 +52,7 @@ def _make_client(db_session: Session, test_storage: EncryptedFileStorage) -> Tes
 
     app.dependency_overrides[get_db] = _override_get_db
     app.dependency_overrides[get_storage] = _override_get_storage
-    return TestClient(app)
+    return attach_csrf_propagation(TestClient(app))
 
 
 def _create_doc(client: TestClient) -> dict:

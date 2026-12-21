@@ -9,9 +9,27 @@ export interface UserSummary {
   email: string;
   full_name: string;
   firms: FirmSummary[];
+  needs_onboarding?: boolean;
 }
 
 export interface LoginResponse {
+  user: UserSummary;
+  csrf_token?: string | null;
+}
+
+export interface RegisterRequest {
+  full_name: string;
+  email: string;
+  password: string;
+  password_confirm: string;
+}
+
+export interface WorkspaceCreateRequest {
+  name: string;
+}
+
+export interface WorkspaceCreateResponse {
+  firm: FirmSummary;
   user: UserSummary;
 }
 

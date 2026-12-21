@@ -62,6 +62,34 @@ def test_storage(tmp_path: Path) -> EncryptedFileStorage:
     )
 
 
+def attach_csrf_propagation(test_client: TestClient) -> TestClient:
+    """Propagate the session-bound X-CSRF-Token header across test-client requests."""
+    csrf_state: dict[str, str | None] = {"token": None}
+    orig_request = TestClient.request
+
+    def _csrf_request(self, method: str, url, *args, **kwargs):
+        headers = dict(kwargs.pop("headers", None) or {})
+        has_explicit_csrf = any(k.lower() == "x-csrf-token" for k in headers)
+        if (
+            method.upper() not in {"GET", "HEAD", "OPTIONS"}
+            and not has_explicit_csrf
+            and csrf_state["token"]
+        ):
+            headers["X-CSRF-Token"] = csrf_state["token"]
+        if headers:
+            kwargs["headers"] = headers
+        resp = orig_request(self, method, url, *args, **kwargs)
+        resp_token = resp.headers.get("X-CSRF-Token")
+        if resp_token:
+            csrf_state["token"] = resp_token
+        if str(url).endswith("/auth/logout") and resp.status_code == 200:
+            csrf_state["token"] = None
+        return resp
+
+    test_client.request = _csrf_request.__get__(test_client, TestClient)
+    return test_client
+
+
 @pytest.fixture()
 def client(
     db_session: Session,
@@ -77,7 +105,9 @@ def client(
 
     app.dependency_overrides[get_db] = _override_get_db
     app.dependency_overrides[get_storage] = _override_get_storage
+
     with TestClient(app) as test_client:
+        attach_csrf_propagation(test_client)
         yield test_client
     app.dependency_overrides.clear()
 

@@ -1,11 +1,22 @@
-"""Authentication request/response schemas."""
+"""Authentication and workspace onboarding request/response schemas."""
 
-from pydantic import BaseModel, Field
+from __future__ import annotations
+
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class LoginRequest(BaseModel):
     email: str = Field(min_length=3, max_length=255)
     password: str = Field(min_length=1, max_length=255)
+
+
+class RegisterRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    full_name: str = Field(min_length=1, max_length=255)
+    email: str = Field(min_length=3, max_length=255)
+    password: str = Field(min_length=1, max_length=255)
+    password_confirm: str = Field(min_length=1, max_length=255)
 
 
 class FirmSummary(BaseModel):
@@ -19,14 +30,31 @@ class UserSummary(BaseModel):
     email: str
     full_name: str
     firms: list[FirmSummary]
+    needs_onboarding: bool = False
 
 
 class LoginResponse(BaseModel):
     user: UserSummary
+    csrf_token: str | None = None
 
 
 class LogoutResponse(BaseModel):
     status: str
+
+
+class CsrfTokenResponse(BaseModel):
+    csrf_token: str
+
+
+class WorkspaceCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=255)
+
+
+class WorkspaceCreateResponse(BaseModel):
+    firm: FirmSummary
+    user: UserSummary
 
 
 class PasswordResetRequest(BaseModel):

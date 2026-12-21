@@ -21,7 +21,7 @@ from app.models.matter import MatterMembership
 from app.realtime.hub import get_realtime_hub
 from app.services.storage import EncryptedFileStorage
 from app.services.validation import FileValidationError, validate_upload_bytes
-from tests.conftest import login_as
+from tests.conftest import attach_csrf_propagation, login_as
 
 ORIGIN = "http://localhost:3000"
 
@@ -37,7 +37,7 @@ def _make_client(db_session: Session, test_storage: EncryptedFileStorage) -> Tes
 
     app.dependency_overrides[get_db] = _override_get_db
     app.dependency_overrides[get_storage] = _override_get_storage
-    return TestClient(app)
+    return attach_csrf_propagation(TestClient(app))
 
 
 def _create_doc(client: TestClient) -> dict:

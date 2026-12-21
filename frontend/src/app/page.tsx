@@ -2,6 +2,7 @@
 
 import { useEffect } from "react";
 import { useRouter } from "next/navigation";
+import { getPostAuthRoute } from "@/lib/accountFlows";
 import { api } from "@/lib/api";
 
 export default function HomePage() {
@@ -11,8 +12,8 @@ export default function HomePage() {
     let active = true;
     api
       .me()
-      .then(() => {
-        if (active) router.replace("/dashboard");
+      .then((user) => {
+        if (active) router.replace(getPostAuthRoute(user));
       })
       .catch(() => {
         if (active) router.replace("/login");

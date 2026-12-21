@@ -27,6 +27,7 @@ import type {
   MergeRecordItem,
   PasswordResetResponse,
   ReferenceItem,
+  RegisterRequest,
   ReviewApprovalItem,
   ReviewCommentItem,
   ReviewRequestDetail,
@@ -38,12 +39,27 @@ import type {
   SearchResponse,
   StructuredContent,
   UserSummary,
+  WorkspaceCreateRequest,
+  WorkspaceCreateResponse,
   WorkspaceListingResponse,
 } from "./types";
 
 export const API_BASE =
   process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/+$/, "") ??
   "http://localhost:8000";
+
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+
+// Strictly in-memory session-bound CSRF token (never persisted to localStorage/sessionStorage).
+let inMemoryCsrfToken: string | null = null;
+
+export function getCsrfToken(): string | null {
+  return inMemoryCsrfToken;
+}
+
+export function setCsrfToken(token: string | null): void {
+  inMemoryCsrfToken = token && token.trim() ? token.trim() : null;
+}
 
 export class ApiError extends Error {
   readonly status: number;
@@ -64,6 +80,7 @@ export class ApiError extends Error {
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const method = (init.method ?? "GET").toUpperCase();
   const isFormData = init.body instanceof FormData;
   const headers: Record<string, string> = {
     Accept: "application/json",
@@ -71,6 +88,9 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   };
   if (!isFormData && !headers["Content-Type"]) {
     headers["Content-Type"] = "application/json";
+  }
+  if (!SAFE_METHODS.has(method) && inMemoryCsrfToken && !headers["X-CSRF-Token"]) {
+    headers["X-CSRF-Token"] = inMemoryCsrfToken;
   }
 
   const response = await fetch(`${API_BASE}${path}`, {
@@ -80,7 +100,15 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers,
   });
 
+  const respCsrf = response.headers.get("X-CSRF-Token");
+  if (respCsrf) {
+    setCsrfToken(respCsrf);
+  }
+
   if (!response.ok) {
+    if (response.status === 401) {
+      setCsrfToken(null);
+    }
     let code = `http_${response.status}`;
     let message = response.statusText || "Request failed";
     let conflict: RevisionConflictInfo | undefined;
@@ -103,19 +131,44 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 export const api = {
-  login(email: string, password: string): Promise<LoginResponse> {
-    return request<LoginResponse>("/api/v1/auth/login", {
+  async login(email: string, password: string): Promise<LoginResponse> {
+    const data = await request<LoginResponse>("/api/v1/auth/login", {
       method: "POST",
       body: JSON.stringify({ email, password }),
     });
+    if (data.csrf_token) setCsrfToken(data.csrf_token);
+    return data;
   },
-  logout(): Promise<{ status: string }> {
-    return request<{ status: string }>("/api/v1/auth/logout", {
+  async register(payload: RegisterRequest): Promise<LoginResponse> {
+    const data = await request<LoginResponse>("/api/v1/auth/register", {
       method: "POST",
+      body: JSON.stringify(payload),
     });
+    if (data.csrf_token) setCsrfToken(data.csrf_token);
+    return data;
+  },
+  async fetchCsrfToken(): Promise<{ csrf_token: string }> {
+    const data = await request<{ csrf_token: string }>("/api/v1/auth/csrf");
+    if (data.csrf_token) setCsrfToken(data.csrf_token);
+    return data;
+  },
+  async logout(): Promise<{ status: string }> {
+    try {
+      return await request<{ status: string }>("/api/v1/auth/logout", {
+        method: "POST",
+      });
+    } finally {
+      setCsrfToken(null);
+    }
   },
   me(): Promise<UserSummary> {
     return request<UserSummary>("/api/v1/auth/me");
+  },
+  createWorkspace(payload: WorkspaceCreateRequest): Promise<WorkspaceCreateResponse> {
+    return request<WorkspaceCreateResponse>("/api/v1/workspaces", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
   },
   listMatters(): Promise<MatterSummary[]> {
     return request<MatterSummary[]>("/api/v1/matters");

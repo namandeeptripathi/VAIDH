@@ -9,11 +9,20 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api import ai, auth, branching, documents, editor, health, matters
+from app.api import ai, auth, branching, documents, editor, health, matters, workspaces
 from app.config import get_settings, validate_production_settings
+from app.db import SessionLocal, get_db
 from app.observability.logging import configure_logging, request_id_var, sanitize_request_id
 from app.observability.metrics import get_metrics
 from app.realtime import ws as realtime_ws
+from app.security.auth import get_session_from_request
+from app.security.csrf import (
+    CSRF_HEADER_NAME,
+    SAFE_HTTP_METHODS,
+    derive_csrf_token,
+    origin_matches,
+    verify_csrf_token,
+)
 
 _req_logger = logging.getLogger("vaidh.http")
 
@@ -40,9 +49,77 @@ def create_app() -> FastAPI:
         allow_origins=[settings.frontend_origin],
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Content-Type", "Accept", "X-Request-ID"],
-        expose_headers=["X-Request-ID"],
+        allow_headers=["Content-Type", "Accept", "X-Request-ID", CSRF_HEADER_NAME],
+        expose_headers=["X-Request-ID", CSRF_HEADER_NAME],
     )
+
+    @app.middleware("http")
+    async def csrf_protection_middleware(request, call_next):
+        if request.method.upper() not in SAFE_HTTP_METHODS and request.url.path.startswith("/api/v1/"):
+            live_settings = get_settings()
+            origin = request.headers.get("origin")
+            referer = request.headers.get("referer")
+
+            # 1. Strict Origin/Referer check protects both pre-auth and authenticated endpoints.
+            if origin is not None:
+                if not origin_matches(origin, live_settings.frontend_origin):
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "error": {
+                                "code": "csrf_origin_mismatch",
+                                "message": "Cross-origin request rejected.",
+                            }
+                        },
+                        headers={"Cache-Control": "no-store"},
+                    )
+            elif referer is not None:
+                if not origin_matches(referer, live_settings.frontend_origin):
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "error": {
+                                "code": "csrf_origin_mismatch",
+                                "message": "Cross-origin request rejected.",
+                            }
+                        },
+                        headers={"Cache-Control": "no-store"},
+                    )
+
+            # 2. Session-bound HMAC CSRF token check for cookie-authenticated mutations.
+            raw_cookie = request.cookies.get(live_settings.session_cookie_name)
+            if raw_cookie:
+                override = request.app.dependency_overrides.get(get_db)
+                if override is not None:
+                    result = override()
+                    csrf_db = next(result) if hasattr(result, "__next__") else result
+                    should_close = False
+                else:
+                    csrf_db = SessionLocal()
+                    should_close = True
+                try:
+                    session_pair = get_session_from_request(request, csrf_db)
+                finally:
+                    if should_close:
+                        csrf_db.close()
+
+                if session_pair is not None:
+                    session_obj, _user = session_pair
+                    expected_csrf = derive_csrf_token(session_obj.token_hash)
+                    provided_csrf = request.headers.get(CSRF_HEADER_NAME)
+                    if not verify_csrf_token(expected_csrf, provided_csrf):
+                        return JSONResponse(
+                            status_code=403,
+                            content={
+                                "error": {
+                                    "code": "csrf_token_invalid",
+                                    "message": "Invalid or missing CSRF token.",
+                                }
+                            },
+                            headers={"Cache-Control": "no-store"},
+                        )
+
+        return await call_next(request)
 
     @app.middleware("http")
     async def observability_middleware(request, call_next):
@@ -147,6 +224,7 @@ def create_app() -> FastAPI:
 
     app.include_router(health.router, prefix="/api/v1")
     app.include_router(auth.router, prefix="/api/v1")
+    app.include_router(workspaces.router, prefix="/api/v1")
     app.include_router(matters.router, prefix="/api/v1")
     app.include_router(documents.router, prefix="/api/v1")
     app.include_router(editor.router, prefix="/api/v1")

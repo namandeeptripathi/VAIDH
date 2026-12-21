@@ -2,10 +2,15 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   NON_ENUMERATING_RESET_MESSAGE,
+  getPostAuthRoute,
+  userNeedsOnboarding,
   validateInvitationAccept,
   validateInvitationCreate,
   validatePasswordResetConfirm,
   validatePasswordResetRequest,
+  validatePasswordStrength,
+  validateRegistration,
+  validateWorkspaceCreate,
 } from "../src/lib/accountFlows.ts";
 
 test("password reset request validates and normalizes email", () => {
@@ -132,4 +137,74 @@ test("invitation accept validates token length bounds", () => {
   });
   assert.equal(validateInvitationAccept("too-short").ok, false);
   assert.equal(validateInvitationAccept("x".repeat(257)).ok, false);
+});
+
+test("registration validates full name, email, password strength, and confirmation", () => {
+  const ok = validateRegistration({
+    fullName: "  Ananya   Sharma  ",
+    email: "  Ananya@Firm.EXAMPLE  ",
+    password: "StrongPassword123",
+    confirmPassword: "StrongPassword123",
+  });
+  assert.deepEqual(ok, {
+    ok: true,
+    value: {
+      full_name: "Ananya Sharma",
+      email: "ananya@firm.example",
+      password: "StrongPassword123",
+      password_confirm: "StrongPassword123",
+    },
+  });
+
+  assert.equal(
+    validateRegistration({
+      fullName: "A",
+      email: "ananya@firm.example",
+      password: "StrongPassword123",
+      confirmPassword: "StrongPassword123",
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validateRegistration({
+      fullName: "Ananya",
+      email: "invalid-email",
+      password: "StrongPassword123",
+      confirmPassword: "StrongPassword123",
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validateRegistration({
+      fullName: "Ananya",
+      email: "ananya@firm.example",
+      password: "StrongPassword123",
+      confirmPassword: "DifferentPassword456",
+    }).ok,
+    false,
+  );
+  assert.notEqual(validatePasswordStrength("short1"), null);
+  assert.notEqual(validatePasswordStrength("allletterspassword"), null);
+  assert.notEqual(validatePasswordStrength("12345678901234"), null);
+  assert.equal(validatePasswordStrength("ValidPassphrase12"), null);
+});
+
+test("workspace creation validation and post-auth onboarding routing", () => {
+  assert.deepEqual(validateWorkspaceCreate({ name: "  Sharma   &  Co  " }), {
+    ok: true,
+    value: { name: "Sharma & Co" },
+  });
+  assert.equal(validateWorkspaceCreate({ name: "A" }).ok, false);
+
+  assert.equal(userNeedsOnboarding({ firms: [], needs_onboarding: true }), true);
+  assert.equal(userNeedsOnboarding({ firms: [] }), true);
+  assert.equal(
+    userNeedsOnboarding({ firms: [{ id: "f1", name: "Firm", role: "partner" }], needs_onboarding: false }),
+    false,
+  );
+  assert.equal(getPostAuthRoute({ firms: [] }), "/onboarding");
+  assert.equal(
+    getPostAuthRoute({ firms: [{ id: "f1", name: "Firm", role: "partner" }] }),
+    "/dashboard",
+  );
 });
