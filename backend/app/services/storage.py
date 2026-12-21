@@ -35,8 +35,12 @@ import uuid
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from sqlalchemy import delete as sa_delete
+from sqlalchemy.orm import Session
 
 from app.config import get_settings
+from app.db import SessionLocal
+from app.models.document import DocumentBlob
 
 ALGORITHM = "AES-256-GCM"
 KEY_BYTES = 32
@@ -225,10 +229,21 @@ class EncryptedFileStorage:
         key: bytes | None = None,
         key_id: str | None = None,
         key_ring: dict[str, bytes] | None = None,
+        backend: str | None = None,
     ) -> None:
         settings = get_settings()
+        chosen_backend = (backend or settings.storage_backend or "filesystem").strip().lower()
+        if chosen_backend not in {"filesystem", "database"}:
+            raise StorageError(f"Unsupported storage backend: '{chosen_backend}'.")
+        if settings.env == "production" and chosen_backend != "database":
+            raise StorageError(
+                "Ephemeral filesystem storage is disabled when VAIDH_ENV=production. "
+                "Configure VAIDH_STORAGE_BACKEND=database."
+            )
+        self.backend = chosen_backend
         self.root_dir = Path(root_dir or settings.storage_root).expanduser().resolve()
-        self.root_dir.mkdir(parents=True, exist_ok=True)
+        if self.backend == "filesystem":
+            self.root_dir.mkdir(parents=True, exist_ok=True)
         self.key = key if key is not None else load_encryption_key()
         if len(self.key) != KEY_BYTES:
             raise StorageError("Encryption key must be exactly 32 bytes.")
@@ -288,36 +303,59 @@ class EncryptedFileStorage:
         document_id: str,
         matter_id: str,
         firm_id: str,
+        db: Session | None = None,
     ) -> StoredObjectMetadata:
         nonce = secrets.token_bytes(NONCE_BYTES)
         aad = _aad_bytes(document_id, matter_id, firm_id)
         ciphertext = self._aesgcm.encrypt(nonce, plaintext, aad)
         sha256_hex = hashlib.sha256(plaintext).hexdigest()
-
         storage_key = f"{uuid.uuid4().hex}.enc"
-        target_path = self._safe_path(storage_key)
 
-        tmp_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                dir=str(self.root_dir),
-                prefix=".tmp_",
-                suffix=".enc",
-                delete=False,
-            ) as tmp:
-                tmp_path = Path(tmp.name)
-                tmp.write(ciphertext)
-                tmp.flush()
-                os.fsync(tmp.fileno())
-            os.replace(str(tmp_path), str(target_path))
+        if self.backend == "database":
+            ciphertext_sha256 = hashlib.sha256(ciphertext).hexdigest()
+            blob = DocumentBlob(
+                storage_key=storage_key,
+                document_id=None,
+                firm_id=firm_id,
+                matter_id=matter_id,
+                ciphertext=ciphertext,
+                ciphertext_size_bytes=len(ciphertext),
+                ciphertext_sha256=ciphertext_sha256,
+            )
+            if db is not None:
+                db.add(blob)
+                db.flush()
+            else:
+                with SessionLocal() as own_db:
+                    try:
+                        own_db.add(blob)
+                        own_db.commit()
+                    except Exception:
+                        own_db.rollback()
+                        raise
+        else:
+            target_path = self._safe_path(storage_key)
+            tmp_path: Path | None = None
             try:
-                os.chmod(target_path, 0o600)
-            except OSError:
-                pass
-            tmp_path = None
-        finally:
-            if tmp_path is not None and tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
+                with tempfile.NamedTemporaryFile(
+                    dir=str(self.root_dir),
+                    prefix=".tmp_",
+                    suffix=".enc",
+                    delete=False,
+                ) as tmp:
+                    tmp_path = Path(tmp.name)
+                    tmp.write(ciphertext)
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                os.replace(str(tmp_path), str(target_path))
+                try:
+                    os.chmod(target_path, 0o600)
+                except OSError:
+                    pass
+                tmp_path = None
+            finally:
+                if tmp_path is not None and tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
 
         return StoredObjectMetadata(
             storage_key=storage_key,
@@ -327,6 +365,14 @@ class EncryptedFileStorage:
             size_bytes=len(plaintext),
             sha256_checksum=sha256_hex,
         )
+
+    def attach_document(self, storage_key: str, document_id: str, db: Session) -> None:
+        """Link a persisted DocumentBlob row to its owning Document (enables ON DELETE CASCADE)."""
+        if self.backend != "database":
+            return
+        blob = db.get(DocumentBlob, storage_key)
+        if blob is not None:
+            blob.document_id = document_id
 
     def get_bytes(
         self,
@@ -338,11 +384,8 @@ class EncryptedFileStorage:
         firm_id: str,
         expected_sha256: str | None = None,
         key_id: str | None = None,
+        db: Session | None = None,
     ) -> bytes:
-        path = self._safe_path(storage_key)
-        if not path.is_file():
-            raise StorageError("Stored object is unavailable.")
-
         try:
             nonce = base64.b64decode(nonce_b64, validate=True)
         except Exception as exc:
@@ -351,7 +394,24 @@ class EncryptedFileStorage:
             raise StorageIntegrityError("Invalid encryption nonce length.")
 
         cipher = self._cipher_for_key_id(key_id)
-        ciphertext = path.read_bytes()
+
+        if self.backend == "database":
+            if db is not None:
+                blob = db.get(DocumentBlob, storage_key)
+            else:
+                with SessionLocal() as own_db:
+                    blob = own_db.get(DocumentBlob, storage_key)
+            if blob is None:
+                raise StorageError("Stored object is unavailable.")
+            ciphertext = bytes(blob.ciphertext)
+            if blob.ciphertext_sha256 and hashlib.sha256(ciphertext).hexdigest() != blob.ciphertext_sha256.lower():
+                raise StorageIntegrityError("Stored object ciphertext integrity check failed.")
+        else:
+            path = self._safe_path(storage_key)
+            if not path.is_file():
+                raise StorageError("Stored object is unavailable.")
+            ciphertext = path.read_bytes()
+
         aad = _aad_bytes(document_id, matter_id, firm_id)
         try:
             plaintext = cipher.decrypt(nonce, ciphertext, aad)
@@ -365,7 +425,18 @@ class EncryptedFileStorage:
 
         return plaintext
 
-    def delete(self, storage_key: str) -> None:
+    def delete(self, storage_key: str, *, db: Session | None = None) -> None:
+        if self.backend == "database":
+            if db is not None:
+                db.execute(sa_delete(DocumentBlob).where(DocumentBlob.storage_key == storage_key))
+            else:
+                with SessionLocal() as own_db:
+                    try:
+                        own_db.execute(sa_delete(DocumentBlob).where(DocumentBlob.storage_key == storage_key))
+                        own_db.commit()
+                    except Exception:
+                        own_db.rollback()
+            return
         try:
             path = self._safe_path(storage_key)
         except StorageError:
@@ -500,11 +571,23 @@ class EncryptedFileStorage:
         matter_id: str,
         firm_id: str,
         expected_sha256: str | None = None,
+        db: Session | None = None,
     ) -> StoredObjectMetadata:
         """Atomically re-encrypt a stored blob to `self.key_id` without risking original data.
 
-        Acquires shared `blob_mutation_lock` so rotation cannot race with an active backup window.
+        Acquires shared `blob_mutation_lock` (filesystem mode) so rotation cannot race with an active backup window.
         """
+        if self.backend == "database":
+            return self._reencrypt_blob_db(
+                storage_key,
+                nonce_b64=nonce_b64,
+                source_key_id=source_key_id,
+                document_id=document_id,
+                matter_id=matter_id,
+                firm_id=firm_id,
+                expected_sha256=expected_sha256,
+                db=db,
+            )
         with blob_mutation_lock(self.root_dir, exclusive=False):
             return self._reencrypt_blob_file_locked(
                 storage_key,
@@ -515,6 +598,75 @@ class EncryptedFileStorage:
                 firm_id=firm_id,
                 expected_sha256=expected_sha256,
             )
+
+    def _reencrypt_blob_db(
+        self,
+        storage_key: str,
+        *,
+        nonce_b64: str,
+        source_key_id: str,
+        document_id: str,
+        matter_id: str,
+        firm_id: str,
+        expected_sha256: str | None = None,
+        db: Session | None = None,
+    ) -> StoredObjectMetadata:
+        plaintext = self.get_bytes(
+            storage_key,
+            nonce_b64=nonce_b64,
+            document_id=document_id,
+            matter_id=matter_id,
+            firm_id=firm_id,
+            expected_sha256=expected_sha256,
+            key_id=source_key_id,
+            db=db,
+        )
+        sha256_hex = hashlib.sha256(plaintext).hexdigest()
+        if source_key_id == self.key_id:
+            return StoredObjectMetadata(
+                storage_key=storage_key,
+                algorithm=ALGORITHM,
+                key_id=self.key_id,
+                nonce_b64=nonce_b64,
+                size_bytes=len(plaintext),
+                sha256_checksum=sha256_hex,
+            )
+
+        aad = _aad_bytes(document_id, matter_id, firm_id)
+        new_nonce = secrets.token_bytes(NONCE_BYTES)
+        new_ciphertext = self._aesgcm.encrypt(new_nonce, plaintext, aad)
+        if self._aesgcm.decrypt(new_nonce, new_ciphertext, aad) != plaintext:
+            raise StorageIntegrityError("Re-encrypted blob failed round-trip verification.")
+        new_ct_sha = hashlib.sha256(new_ciphertext).hexdigest()
+
+        def _update(session: Session) -> None:
+            blob = session.get(DocumentBlob, storage_key)
+            if blob is None:
+                raise StorageError("Stored object is unavailable.")
+            blob.ciphertext = new_ciphertext
+            blob.ciphertext_size_bytes = len(new_ciphertext)
+            blob.ciphertext_sha256 = new_ct_sha
+
+        if db is not None:
+            _update(db)
+            db.flush()
+        else:
+            with SessionLocal() as own_db:
+                try:
+                    _update(own_db)
+                    own_db.commit()
+                except Exception:
+                    own_db.rollback()
+                    raise
+
+        return StoredObjectMetadata(
+            storage_key=storage_key,
+            algorithm=ALGORITHM,
+            key_id=self.key_id,
+            nonce_b64=base64.b64encode(new_nonce).decode("ascii"),
+            size_bytes=len(plaintext),
+            sha256_checksum=sha256_hex,
+        )
 
     def _reencrypt_blob_file_locked(
         self,

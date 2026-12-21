@@ -33,6 +33,7 @@ def _prod_settings(**overrides) -> Settings:
         "session_cookie_name": "vaidh_session",
         "session_ttl_hours": 12,
         "session_cookie_secure": True,
+        "storage_backend": "database",
         "storage_key_b64": _b64_key(secrets.token_bytes(32)),
         "storage_key_id": "prod-key-v2",
     }

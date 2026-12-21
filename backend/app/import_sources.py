@@ -166,24 +166,25 @@ def import_sources_to_workspace(
         doc_id = str(uuid.uuid4())
         doc_status = "staged_replacement" if item.import_stage == "staged_replacement" else "active"
 
-        with blob_mutation_lock(storage.root_dir, exclusive=False):
-            stored = storage.put_bytes(
-                raw_bytes,
-                document_id=doc_id,
-                matter_id=item.matter_id,
-                firm_id=item.firm_id,
-            )
-            enc_text = (
-                storage.encrypt_text(
-                    extraction.text,
+        if storage.backend == "database":
+            try:
+                stored = storage.put_bytes(
+                    raw_bytes,
                     document_id=doc_id,
                     matter_id=item.matter_id,
                     firm_id=item.firm_id,
+                    db=db,
                 )
-                if extraction.status == "indexed" and extraction.text
-                else None
-            )
-            try:
+                enc_text = (
+                    storage.encrypt_text(
+                        extraction.text,
+                        document_id=doc_id,
+                        matter_id=item.matter_id,
+                        firm_id=item.firm_id,
+                    )
+                    if extraction.status == "indexed" and extraction.text
+                    else None
+                )
                 doc = Document(
                     id=doc_id,
                     firm_id=item.firm_id,
@@ -213,6 +214,8 @@ def import_sources_to_workspace(
                     uploaded_by=imported_by_user_id,
                 )
                 db.add(doc)
+                db.flush()
+                storage.attach_document(stored.storage_key, doc.id, db)
                 record_audit_event(
                     db,
                     actor_user_id=imported_by_user_id,
@@ -231,8 +234,75 @@ def import_sources_to_workspace(
                 db.commit()
             except Exception:
                 db.rollback()
-                storage.delete(stored.storage_key)
                 raise
+        else:
+            with blob_mutation_lock(storage.root_dir, exclusive=False):
+                stored = storage.put_bytes(
+                    raw_bytes,
+                    document_id=doc_id,
+                    matter_id=item.matter_id,
+                    firm_id=item.firm_id,
+                )
+                enc_text = (
+                    storage.encrypt_text(
+                        extraction.text,
+                        document_id=doc_id,
+                        matter_id=item.matter_id,
+                        firm_id=item.firm_id,
+                    )
+                    if extraction.status == "indexed" and extraction.text
+                    else None
+                )
+                try:
+                    doc = Document(
+                        id=doc_id,
+                        firm_id=item.firm_id,
+                        matter_id=item.matter_id,
+                        folder_id=None,
+                        original_filename=validated.normalized_filename,
+                        display_name=validated.normalized_filename,
+                        storage_key=stored.storage_key,
+                        declared_mime_type=validated.detected_mime_type,
+                        detected_mime_type=validated.detected_mime_type,
+                        detected_file_type=validated.detected_file_type,
+                        size_bytes=stored.size_bytes,
+                        sha256_checksum=stored.sha256_checksum,
+                        encryption_algorithm=stored.algorithm,
+                        encryption_key_id=stored.key_id,
+                        encryption_nonce_b64=stored.nonce_b64,
+                        status=doc_status,
+                        source_id=item.source_id,
+                        source_revision=item.source_revision,
+                        replaces_source_revision=item.replaces_source_revision,
+                        source_relative_path=item.relative_path,
+                        extraction_status=extraction.status,
+                        extracted_text_ciphertext_b64=enc_text.ciphertext_b64 if enc_text else None,
+                        extracted_text_nonce_b64=enc_text.nonce_b64 if enc_text else None,
+                        extracted_text_key_id=enc_text.key_id if enc_text else None,
+                        extraction_error=extraction.error_code,
+                        uploaded_by=imported_by_user_id,
+                    )
+                    db.add(doc)
+                    record_audit_event(
+                        db,
+                        actor_user_id=imported_by_user_id,
+                        firm_id=item.firm_id,
+                        matter_id=item.matter_id,
+                        action="source.imported",
+                        target_type="document",
+                        target_id=doc_id,
+                        outcome="succeeded",
+                        metadata={
+                            "source_id": item.source_id,
+                            "source_revision": item.source_revision,
+                            "status": doc_status,
+                        },
+                    )
+                    db.commit()
+                except Exception:
+                    db.rollback()
+                    storage.delete(stored.storage_key)
+                    raise
 
         if doc_status == "staged_replacement":
             imported_staged += 1

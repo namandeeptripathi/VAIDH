@@ -381,6 +381,7 @@ def create_editable_from_source(
             firm_id=source_doc.firm_id,
             expected_sha256=source_doc.sha256_checksum,
             key_id=source_doc.encryption_key_id,
+            db=db,
         )
     except (StorageError, StorageIntegrityError) as exc:
         logger.error("Failed to read source document %s for editable import.", source_doc.id)

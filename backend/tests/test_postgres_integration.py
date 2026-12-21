@@ -148,6 +148,8 @@ def pg_client(
     app.dependency_overrides[get_db] = _override_db
     app.dependency_overrides[get_storage] = _override_storage
     with TestClient(app) as client:
+        from tests.conftest import attach_csrf_propagation
+        attach_csrf_propagation(client)
         yield client
     app.dependency_overrides.clear()
 

@@ -302,9 +302,9 @@ def test_real_postgres_end_to_end_backup_and_restore_drill(tmp_path: Path) -> No
         database_url=restore_url,
         storage_root=restore_storage_dir,
         storage=restored_storage,
-        expected_alembic_revision="0009_password_reset_tokens",
+        expected_alembic_revision="0010_document_blobs",
     )
-    assert verify_result["alembic_revision"] == "0009_password_reset_tokens"
+    assert verify_result["alembic_revision"] == "0010_document_blobs"
     assert verify_result["verified_documents"] >= 2
 
     # 5. Missing historical key MUST fail cleanly with UnknownKeyError (no plaintext fallback!).
@@ -318,7 +318,7 @@ def test_real_postgres_end_to_end_backup_and_restore_drill(tmp_path: Path) -> No
             database_url=restore_url,
             storage_root=restore_storage_dir,
             storage=incomplete_storage,
-            expected_alembic_revision="0009_password_reset_tokens",
+            expected_alembic_revision="0010_document_blobs",
         )
 
 

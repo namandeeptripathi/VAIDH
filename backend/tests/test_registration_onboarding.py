@@ -41,6 +41,7 @@ def _valid_prod_cross_site_settings() -> Settings:
         session_ttl_hours=24,
         session_cookie_secure=True,
         session_cookie_samesite="none",
+        storage_backend="database",
         storage_key_b64=base64.b64encode(secrets.token_bytes(32)).decode("ascii"),
         storage_key_id="prod-key-2026-12",
     )

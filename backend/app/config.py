@@ -65,6 +65,11 @@ class Settings(BaseSettings):
     seed_data_path: str = str(REPO_ROOT / "sample_data" / "seed_data.json")
     invitation_ttl_hours: int = 48
 
+    # Encrypted storage backend:
+    # - "filesystem": local development/test encrypted `.enc` files under VAIDH_STORAGE_ROOT.
+    # - "database": durable AES-256-GCM ciphertext stored in PostgreSQL BYTEA (`document_blobs`).
+    # Production strictly requires "database" to avoid ephemeral filesystem data loss.
+    storage_backend: Literal["filesystem", "database"] = "filesystem"
     # Encrypted private file storage (keys live OUTSIDE the repository).
     storage_root: str = str(DEFAULT_VAIDH_HOME / "storage")
     storage_key_file: str = str(DEFAULT_VAIDH_HOME / "vaidh_storage.key")
@@ -136,6 +141,12 @@ def validate_production_settings(settings: Settings) -> None:
         errors.append(
             "VAIDH_DEMO_PASSWORD must not be set when VAIDH_ENV=production "
             "(demo credentials and demo authentication are disabled in production)."
+        )
+
+    if settings.storage_backend != "database":
+        errors.append(
+            "VAIDH_STORAGE_BACKEND must be 'database' when VAIDH_ENV=production "
+            "(ephemeral filesystem storage is disabled in production)."
         )
 
     key_b64 = (settings.storage_key_b64 or "").strip()

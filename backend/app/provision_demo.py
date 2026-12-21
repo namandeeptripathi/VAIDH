@@ -40,6 +40,7 @@ def provision_demo_environment(
         root_dir=Path(settings.storage_root).expanduser(),
         key=key,
         key_id=settings.storage_key_id,
+        backend=settings.storage_backend,
     )
 
     base_dir = Path(sample_data_dir) if sample_data_dir else Path(settings.seed_data_path).parent

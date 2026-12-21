@@ -364,13 +364,14 @@ async def upload_document(
             )
 
     try:
-        with blob_mutation_lock(storage.root_dir, exclusive=False):
+        if storage.backend == "database":
             try:
                 stored = storage.put_bytes(
                     raw_bytes,
                     document_id=doc_id,
                     matter_id=matter_id,
                     firm_id=ctx.matter.firm_id,
+                    db=db,
                 )
                 enc_text = (
                     storage.encrypt_text(
@@ -407,6 +408,8 @@ async def upload_document(
                     uploaded_by=user.id,
                 )
                 db.add(doc)
+                db.flush()
+                storage.attach_document(stored.storage_key, doc.id, db)
                 record_audit_event(
                     db,
                     actor_user_id=user.id,
@@ -431,8 +434,77 @@ async def upload_document(
                         db.rollback()
                     except Exception:
                         pass
-                _safe_cleanup_uncommitted_blob()
                 raise
+        else:
+            with blob_mutation_lock(storage.root_dir, exclusive=False):
+                try:
+                    stored = storage.put_bytes(
+                        raw_bytes,
+                        document_id=doc_id,
+                        matter_id=matter_id,
+                        firm_id=ctx.matter.firm_id,
+                    )
+                    enc_text = (
+                        storage.encrypt_text(
+                            extraction.text,
+                            document_id=doc_id,
+                            matter_id=matter_id,
+                            firm_id=ctx.matter.firm_id,
+                        )
+                        if extraction.status == "indexed" and extraction.text
+                        else None
+                    )
+                    doc = Document(
+                        id=doc_id,
+                        firm_id=ctx.matter.firm_id,
+                        matter_id=matter_id,
+                        folder_id=folder_id,
+                        original_filename=validated.normalized_filename,
+                        display_name=display_name,
+                        storage_key=stored.storage_key,
+                        declared_mime_type=file.content_type,
+                        detected_mime_type=validated.detected_mime_type,
+                        detected_file_type=validated.detected_file_type,
+                        size_bytes=stored.size_bytes,
+                        sha256_checksum=stored.sha256_checksum,
+                        encryption_algorithm=stored.algorithm,
+                        encryption_key_id=stored.key_id,
+                        encryption_nonce_b64=stored.nonce_b64,
+                        status="active",
+                        extraction_status=extraction.status,
+                        extracted_text_ciphertext_b64=enc_text.ciphertext_b64 if enc_text else None,
+                        extracted_text_nonce_b64=enc_text.nonce_b64 if enc_text else None,
+                        extracted_text_key_id=enc_text.key_id if enc_text else None,
+                        extraction_error=extraction.error_code,
+                        uploaded_by=user.id,
+                    )
+                    db.add(doc)
+                    record_audit_event(
+                        db,
+                        actor_user_id=user.id,
+                        firm_id=ctx.matter.firm_id,
+                        matter_id=matter_id,
+                        action="document.uploaded",
+                        target_type="document",
+                        target_id=doc.id,
+                        outcome="succeeded",
+                        metadata={
+                            "file_type": doc.detected_file_type,
+                            "size_bytes": doc.size_bytes,
+                        },
+                    )
+                    commit_attempted = True
+                    db.commit()
+                    committed = True
+                    db.refresh(doc)
+                except Exception:
+                    if not committed:
+                        try:
+                            db.rollback()
+                        except Exception:
+                            pass
+                    _safe_cleanup_uncommitted_blob()
+                    raise
     except StorageBusyError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -530,6 +602,7 @@ def preview_document(
             firm_id=doc.firm_id,
             expected_sha256=doc.sha256_checksum,
             key_id=doc.encryption_key_id,
+            db=db,
         )
     except (StorageIntegrityError, StorageError) as exc:
         raise HTTPException(
@@ -595,6 +668,7 @@ def download_document(
             firm_id=doc.firm_id,
             expected_sha256=doc.sha256_checksum,
             key_id=doc.encryption_key_id,
+            db=db,
         )
     except (StorageIntegrityError, StorageError) as exc:
         raise HTTPException(

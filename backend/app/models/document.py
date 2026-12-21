@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import DateTime, ForeignKey, Integer, LargeBinary, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
@@ -99,3 +99,24 @@ class Document(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
     )
+
+
+class DocumentBlob(Base):
+    """Durable AES-256-GCM encrypted binary payload store (PostgreSQL BYTEA / SQLite BLOB)."""
+
+    __tablename__ = "document_blobs"
+
+    storage_key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    document_id: Mapped[str | None] = mapped_column(
+        String(64),
+        ForeignKey("documents.id", ondelete="CASCADE"),
+        nullable=True,
+        unique=True,
+        index=True,
+    )
+    firm_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    matter_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    ciphertext_size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    ciphertext_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)

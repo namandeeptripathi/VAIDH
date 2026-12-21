@@ -39,6 +39,7 @@ def _valid_prod_settings(**overrides) -> Settings:
         "session_ttl_hours": 12,
         "session_cookie_secure": True,
         "session_cookie_samesite": "lax",
+        "storage_backend": "database",
         "storage_key_b64": key_b64,
         "storage_key_id": "prod-key-2026-01",
     }

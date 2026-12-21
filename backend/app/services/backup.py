@@ -469,17 +469,38 @@ def verify_restored_documents(
         engine.dispose()
 
     verified_count = 0
-    for doc_id, matter_id, firm_id, storage_key, nonce_b64, key_id, expected_sha in rows:
-        storage.get_bytes(
-            storage_key,
-            nonce_b64=nonce_b64,
-            document_id=doc_id,
-            matter_id=matter_id,
-            firm_id=firm_id,
-            expected_sha256=expected_sha,
-            key_id=key_id,
-        )
-        verified_count += 1
+    if storage.backend == "database":
+        from sqlalchemy.orm import Session as _Session
+
+        engine = create_engine(database_url, future=True)
+        try:
+            with _Session(engine) as verify_db:
+                for doc_id, matter_id, firm_id, storage_key, nonce_b64, key_id, expected_sha in rows:
+                    storage.get_bytes(
+                        storage_key,
+                        nonce_b64=nonce_b64,
+                        document_id=doc_id,
+                        matter_id=matter_id,
+                        firm_id=firm_id,
+                        expected_sha256=expected_sha,
+                        key_id=key_id,
+                        db=verify_db,
+                    )
+                    verified_count += 1
+        finally:
+            engine.dispose()
+    else:
+        for doc_id, matter_id, firm_id, storage_key, nonce_b64, key_id, expected_sha in rows:
+            storage.get_bytes(
+                storage_key,
+                nonce_b64=nonce_b64,
+                document_id=doc_id,
+                matter_id=matter_id,
+                firm_id=firm_id,
+                expected_sha256=expected_sha,
+                key_id=key_id,
+            )
+            verified_count += 1
 
     return {"alembic_revision": alembic_rev, "verified_documents": verified_count}
 
