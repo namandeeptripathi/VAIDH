@@ -13,7 +13,9 @@ import { useRouter } from "next/navigation";
 import { LegalWorkspaceScene } from "@/components/LegalWorkspaceScene";
 import { VaidhMark } from "@/components/VaidhMark";
 import { getPostAuthRoute } from "@/lib/accountFlows";
+import { formatLabel } from "@/lib/format";
 import { ApiError, api } from "@/lib/api";
+import type { DemoAccountInfo } from "@/lib/types";
 
 /**
  * Post-authentication transition sequence:
@@ -92,6 +94,24 @@ export default function LoginPage() {
   const [status, setStatus] = useState<"idle" | "submitting" | "success">("idle");
   const [phase, setPhase] = useState<Phase>("form");
   const [authenticatedName, setAuthenticatedName] = useState("");
+  const [demoAccounts, setDemoAccounts] = useState<DemoAccountInfo[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .demoStatus()
+      .then((res) => {
+        if (active && res.demo_mode_enabled && res.accounts.length > 0) {
+          setDemoAccounts(res.accounts);
+        }
+      })
+      .catch(() => {
+        // Non-critical: silently omit demo directory if unavailable.
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     aliveRef.current = true;
@@ -486,6 +506,56 @@ export default function LoginPage() {
                         <Link href="/register">Create an account</Link>
                         <Link href="/forgot-password">Forgot password?</Link>
                       </p>
+
+                      {demoAccounts.length > 0 ? (
+                        <details
+                          className="muted-sm vl-rise"
+                          style={{
+                            ...cssVars({ "--d": "1.75s" }),
+                            marginTop: "0.85rem",
+                            borderTop: "1px solid rgba(15, 29, 51, 0.12)",
+                            paddingTop: "0.75rem",
+                          }}
+                        >
+                          <summary style={{ cursor: "pointer", fontWeight: 500 }}>
+                            Evaluation demo accounts
+                          </summary>
+                          <p style={{ margin: "0.45rem 0 0.5rem", fontSize: "0.78rem", lineHeight: 1.4 }}>
+                            Fictional accounts for evaluation only. Passwords are supplied
+                            separately by the deployment administrator and are never exposed here.
+                          </p>
+                          <div style={{ display: "flex", flexDirection: "column", gap: "0.35rem" }}>
+                            {demoAccounts.map((acc) => (
+                              <button
+                                key={acc.email}
+                                type="button"
+                                disabled={locked}
+                                onClick={() => {
+                                  setEmail(acc.email);
+                                  setError(null);
+                                  passwordRef.current?.focus();
+                                }}
+                                style={{
+                                  textAlign: "left",
+                                  background: "rgba(15, 29, 51, 0.04)",
+                                  border: "1px solid rgba(15, 29, 51, 0.1)",
+                                  borderRadius: "6px",
+                                  padding: "0.4rem 0.6rem",
+                                  cursor: locked ? "default" : "pointer",
+                                  color: "inherit",
+                                  font: "inherit",
+                                  fontSize: "0.78rem",
+                                  lineHeight: 1.35,
+                                }}
+                              >
+                                <strong>{acc.name}</strong> · {formatLabel(acc.role)} ({acc.firm_name})
+                                <br />
+                                <span style={{ opacity: 0.78 }}>{acc.email}</span>
+                              </button>
+                            ))}
+                          </div>
+                        </details>
+                      ) : null}
                     </form>
                   </section>
                 </div>

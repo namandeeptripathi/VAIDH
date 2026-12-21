@@ -19,6 +19,8 @@ from app.db import get_db
 from app.models.identity import Firm, FirmMembership, User, UserSession
 from app.schemas.auth import (
     CsrfTokenResponse,
+    DemoAccountInfo,
+    DemoStatusResponse,
     FirmSummary,
     LoginRequest,
     LoginResponse,
@@ -80,6 +82,60 @@ def _load_demo_account_identities(seed_data_path: str) -> tuple[frozenset[str], 
     return frozenset(ids), frozenset(emails)
 
 
+def _demo_accounts_blocked(settings: Settings) -> bool:
+    """Return True when demo accounts must be blocked from login/password reset."""
+    return settings.env == "production" and not settings.demo_mode_enabled
+
+
+@lru_cache(maxsize=4)
+def _load_demo_account_directory(seed_data_path: str) -> tuple[DemoAccountInfo, ...]:
+    """Return non-secret evaluator directory built from seed_data.json (never passwords)."""
+    path = Path(seed_data_path)
+    if not path.is_file():
+        return ()
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return ()
+    firms_by_id = {
+        str(f["id"]): str(f["name"])
+        for f in payload.get("firms", [])
+        if isinstance(f, dict) and f.get("id") and f.get("name")
+    }
+    accounts: list[DemoAccountInfo] = []
+    for entry in payload.get("users", []):
+        if not isinstance(entry, dict):
+            continue
+        email = entry.get("email")
+        name = entry.get("full_name") or entry.get("name")
+        role = entry.get("role")
+        firm_id = entry.get("firm_id")
+        if email and name and role:
+            accounts.append(
+                DemoAccountInfo(
+                    name=str(name),
+                    email=str(email).strip().lower(),
+                    role=str(role),
+                    firm_name=firms_by_id.get(str(firm_id), "Demo Firm"),
+                )
+            )
+    return tuple(accounts)
+
+
+@router.get("/demo-status", response_model=DemoStatusResponse)
+def get_demo_status() -> DemoStatusResponse:
+    """Expose whether demo mode is enabled and non-secret evaluator account labels.
+
+    Never returns passwords, hashes, tokens, or demo metadata when demo mode is disabled.
+    """
+    settings = get_settings()
+    enabled = settings.demo_mode_enabled or settings.env == "development"
+    if not enabled:
+        return DemoStatusResponse(demo_mode_enabled=False, accounts=[])
+    return DemoStatusResponse(
+        demo_mode_enabled=True,
+        accounts=list(_load_demo_account_directory(settings.seed_data_path)),
+    )
 def _is_demo_account(user: User | None, email: str, seed_data_path: str) -> bool:
     demo_ids, demo_emails = _load_demo_account_identities(seed_data_path)
     if user is not None and user.id in demo_ids:
@@ -302,7 +358,7 @@ def login(
 
     user = db.scalar(select(User).where(User.email == email))
 
-    if settings.env == "production" and _is_demo_account(user, email, settings.seed_data_path):
+    if _demo_accounts_blocked(settings) and _is_demo_account(user, email, settings.seed_data_path):
         verify_password(payload.password, _DUMMY_PASSWORD_HASH)
         limiter.record(rl_key, window_seconds=settings.login_rate_limit_window_seconds)
         record_audit_event(
@@ -467,7 +523,7 @@ def request_password_reset(
 
     user = db.scalar(select(User).where(User.email == email))
     if user and user.is_active and not (
-        settings.env == "production" and _is_demo_account(user, email, settings.seed_data_path)
+        _demo_accounts_blocked(settings) and _is_demo_account(user, email, settings.seed_data_path)
     ):
         issue_password_reset_token(db, user=user)
         db.commit()

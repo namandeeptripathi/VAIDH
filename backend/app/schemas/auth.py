@@ -69,3 +69,15 @@ class PasswordResetConfirmRequest(BaseModel):
 class PasswordResetResponse(BaseModel):
     status: str
     message: str
+
+
+class DemoAccountInfo(BaseModel):
+    name: str
+    email: str
+    role: str
+    firm_name: str
+
+
+class DemoStatusResponse(BaseModel):
+    demo_mode_enabled: bool
+    accounts: list[DemoAccountInfo] = Field(default_factory=list)

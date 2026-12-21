@@ -9,6 +9,8 @@ from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.security.passwords import validate_password_strength
+
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = BACKEND_DIR.parent
 DEFAULT_VAIDH_HOME = Path.home() / ".vaidh"
@@ -58,6 +60,7 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     metrics_token: str | None = None
 
+    demo_mode_enabled: bool = False
     demo_password: str | None = DEFAULT_DEMO_PASSWORD
     seed_data_path: str = str(REPO_ROOT / "sample_data" / "seed_data.json")
     invitation_ttl_hours: int = 48
@@ -112,7 +115,24 @@ def validate_production_settings(settings: Settings) -> None:
 
     demo_pw_explicitly_set = "demo_password" in settings.model_fields_set
     demo_pw = (settings.demo_password or "").strip()
-    if demo_pw_explicitly_set and demo_pw:
+    if settings.demo_mode_enabled:
+        if not demo_pw_explicitly_set or not demo_pw:
+            errors.append(
+                "VAIDH_DEMO_PASSWORD must be explicitly configured when VAIDH_DEMO_MODE_ENABLED=true "
+                "in production."
+            )
+        elif demo_pw == DEFAULT_DEMO_PASSWORD:
+            errors.append(
+                "VAIDH_DEMO_PASSWORD must not use the insecure local default password when "
+                "VAIDH_DEMO_MODE_ENABLED=true in production."
+            )
+        else:
+            pw_error = validate_password_strength(demo_pw)
+            if pw_error is not None:
+                errors.append(
+                    f"VAIDH_DEMO_PASSWORD does not meet production strength requirements: {pw_error}"
+                )
+    elif demo_pw_explicitly_set and demo_pw:
         errors.append(
             "VAIDH_DEMO_PASSWORD must not be set when VAIDH_ENV=production "
             "(demo credentials and demo authentication are disabled in production)."

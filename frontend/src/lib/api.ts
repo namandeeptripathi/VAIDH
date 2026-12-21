@@ -9,6 +9,7 @@ import type {
   BranchSummary,
   CommentItem,
   ConflictResolutionInput,
+  DemoStatusResponse,
   DocumentItem,
   DocxPreviewResponse,
   EditableDocumentDetail,
@@ -163,6 +164,9 @@ export const api = {
   },
   me(): Promise<UserSummary> {
     return request<UserSummary>("/api/v1/auth/me");
+  },
+  demoStatus(): Promise<DemoStatusResponse> {
+    return request<DemoStatusResponse>("/api/v1/auth/demo-status");
   },
   createWorkspace(payload: WorkspaceCreateRequest): Promise<WorkspaceCreateResponse> {
     return request<WorkspaceCreateResponse>("/api/v1/workspaces", {

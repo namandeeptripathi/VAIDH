@@ -38,6 +38,18 @@ export interface PasswordResetResponse {
   message: string;
 }
 
+export interface DemoAccountInfo {
+  name: string;
+  email: string;
+  role: string;
+  firm_name: string;
+}
+
+export interface DemoStatusResponse {
+  demo_mode_enabled: boolean;
+  accounts: DemoAccountInfo[];
+}
+
 export type InvitationRole = "editor" | "invited_reviewer";
 
 export interface InvitationCreateRequest {

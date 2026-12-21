@@ -26,7 +26,7 @@ from pathlib import Path
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from app.config import ProductionConfigurationError, get_settings
+from app.config import DEFAULT_DEMO_PASSWORD, ProductionConfigurationError, get_settings
 from app.db import SessionLocal
 from app.models.ai import (
     AIAttempt,
@@ -52,7 +52,7 @@ from app.models.editor import (
 )
 from app.models.identity import Firm, FirmMembership, Invitation, User, UserSession
 from app.models.matter import Client, Matter, MatterMembership
-from app.security.passwords import hash_password
+from app.security.passwords import hash_password, validate_password_strength
 
 
 def load_seed_payload(seed_path: str | Path | None = None) -> dict:
@@ -117,124 +117,126 @@ def seed_database(
     *,
     seed_path: str | Path | None = None,
     demo_password: str | None = None,
+    sync_passwords: bool = False,
 ) -> dict[str, int]:
-    """Idempotently upsert firms, clients, users, memberships, and matters."""
+    """Idempotently upsert firms, clients, users, memberships, and matters.
+
+    In production (`VAIDH_ENV=production`), seeding is permitted ONLY when
+    `VAIDH_DEMO_MODE_ENABLED=true` and a strong, non-default `VAIDH_DEMO_PASSWORD`
+    is configured. Existing user passwords are preserved unless `sync_passwords=True`.
+    """
     settings = get_settings()
-    if settings.env == "production":
+    if settings.env == "production" and not settings.demo_mode_enabled:
         raise ProductionConfigurationError(
             "Demo account seeding is disabled when VAIDH_ENV=production."
         )
     effective_password = (demo_password if demo_password is not None else settings.demo_password) or ""
     if not effective_password.strip():
-        raise ValueError("Demo seed password must be non-empty in development/test environments.")
+        raise ValueError("Demo seed password must be non-empty.")
+    if settings.env == "production":
+        if effective_password.strip() == DEFAULT_DEMO_PASSWORD:
+            raise ProductionConfigurationError(
+                "VAIDH_DEMO_PASSWORD must not use the insecure local default password in production."
+            )
+        pw_error = validate_password_strength(effective_password)
+        if pw_error is not None:
+            raise ProductionConfigurationError(
+                f"VAIDH_DEMO_PASSWORD does not meet production strength requirements: {pw_error}"
+            )
     payload = load_seed_payload(seed_path)
     pw_hash = hash_password(effective_password)
 
-    for firm in payload.get("firms", []):
-        obj = db.get(Firm, firm["id"])
-        if obj:
-            obj.name = firm["name"]
-        else:
-            db.add(Firm(id=firm["id"], name=firm["name"]))
+    try:
+        for firm in payload.get("firms", []):
+            obj = db.get(Firm, firm["id"])
+            if obj is None:
+                db.add(Firm(id=firm["id"], name=firm["name"]))
 
-    for client in payload.get("clients", []):
-        obj = db.get(Client, client["id"])
-        if obj:
-            obj.firm_id = client["firm_id"]
-            obj.name = client["name"]
-        else:
-            db.add(Client(id=client["id"], firm_id=client["firm_id"], name=client["name"]))
+        for client in payload.get("clients", []):
+            obj = db.get(Client, client["id"])
+            if obj is None:
+                db.add(Client(id=client["id"], firm_id=client["firm_id"], name=client["name"]))
 
-    derived_firm_memberships: list[dict[str, str]] = []
-    for user in payload.get("users", []):
-        email = user["email"].strip().lower()
-        full_name = user.get("full_name") or user["name"]
-        obj = db.get(User, user["id"])
-        if obj:
-            obj.email = email
-            obj.full_name = full_name
-            obj.is_active = True
-        else:
-            db.add(
-                User(
-                    id=user["id"],
-                    email=email,
-                    full_name=full_name,
-                    password_hash=pw_hash,
-                    is_active=True,
+        derived_firm_memberships: list[dict[str, str]] = []
+        for user in payload.get("users", []):
+            email = user["email"].strip().lower()
+            full_name = user.get("full_name") or user["name"]
+            obj = db.get(User, user["id"])
+            if obj is not None:
+                if sync_passwords:
+                    obj.password_hash = pw_hash
+            else:
+                db.add(
+                    User(
+                        id=user["id"],
+                        email=email,
+                        full_name=full_name,
+                        password_hash=pw_hash,
+                        is_active=True,
+                    )
+                )
+            if "firm_id" in user and "role" in user:
+                derived_firm_memberships.append(
+                    {"firm_id": user["firm_id"], "user_id": user["id"], "role": user["role"]}
+                )
+
+        db.flush()
+
+        firm_memberships = payload.get("firm_memberships") or derived_firm_memberships
+        for fm in firm_memberships:
+            existing = db.scalar(
+                select(FirmMembership).where(
+                    FirmMembership.firm_id == fm["firm_id"],
+                    FirmMembership.user_id == fm["user_id"],
                 )
             )
-        if "firm_id" in user and "role" in user:
-            derived_firm_memberships.append(
-                {"firm_id": user["firm_id"], "user_id": user["id"], "role": user["role"]}
-            )
+            if existing is None:
+                db.add(
+                    FirmMembership(
+                        firm_id=fm["firm_id"],
+                        user_id=fm["user_id"],
+                        role=fm["role"],
+                        status="active",
+                    )
+                )
 
-    db.flush()
+        for matter in payload.get("matters", []):
+            obj = db.get(Matter, matter["id"])
+            if obj is None:
+                db.add(
+                    Matter(
+                        id=matter["id"],
+                        firm_id=matter["firm_id"],
+                        client_id=matter.get("client_id"),
+                        name=matter["name"],
+                        description=matter.get("description", ""),
+                        status=matter.get("status", "active"),
+                    )
+                )
 
-    firm_memberships = payload.get("firm_memberships") or derived_firm_memberships
-    for fm in firm_memberships:
-        existing = db.scalar(
-            select(FirmMembership).where(
-                FirmMembership.firm_id == fm["firm_id"],
-                FirmMembership.user_id == fm["user_id"],
-            )
-        )
-        if existing:
-            existing.role = fm["role"]
-            existing.status = "active"
-        else:
-            db.add(
-                FirmMembership(
-                    firm_id=fm["firm_id"],
-                    user_id=fm["user_id"],
-                    role=fm["role"],
-                    status="active",
+        db.flush()
+
+        for mm in payload.get("matter_memberships", []):
+            existing = db.scalar(
+                select(MatterMembership).where(
+                    MatterMembership.matter_id == mm["matter_id"],
+                    MatterMembership.user_id == mm["user_id"],
                 )
             )
-
-    for matter in payload.get("matters", []):
-        obj = db.get(Matter, matter["id"])
-        if obj:
-            obj.firm_id = matter["firm_id"]
-            obj.client_id = matter.get("client_id")
-            obj.name = matter["name"]
-            obj.description = matter.get("description", "")
-            obj.status = matter.get("status", "active")
-        else:
-            db.add(
-                Matter(
-                    id=matter["id"],
-                    firm_id=matter["firm_id"],
-                    client_id=matter.get("client_id"),
-                    name=matter["name"],
-                    description=matter.get("description", ""),
-                    status=matter.get("status", "active"),
+            if existing is None:
+                db.add(
+                    MatterMembership(
+                        matter_id=mm["matter_id"],
+                        user_id=mm["user_id"],
+                        role=mm["role"],
+                        status="active",
+                    )
                 )
-            )
 
-    db.flush()
-
-    for mm in payload.get("matter_memberships", []):
-        existing = db.scalar(
-            select(MatterMembership).where(
-                MatterMembership.matter_id == mm["matter_id"],
-                MatterMembership.user_id == mm["user_id"],
-            )
-        )
-        if existing:
-            existing.role = mm["role"]
-            existing.status = "active"
-        else:
-            db.add(
-                MatterMembership(
-                    matter_id=mm["matter_id"],
-                    user_id=mm["user_id"],
-                    role=mm["role"],
-                    status="active",
-                )
-            )
-
-    db.commit()
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     return {
         "firms": len(payload.get("firms", [])),
         "clients": len(payload.get("clients", [])),
