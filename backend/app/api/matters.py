@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -129,6 +129,11 @@ def remove_matter_member(
     authz = AuthorizationService(db)
     ctx = authz.require_matter_action(user, matter_id, MatterAction.MANAGE_MEMBERS)
 
+    # Serialize concurrent membership changes on this matter (row lock on PostgreSQL).
+    db.execute(
+        select(Matter.id).where(Matter.id == ctx.matter.id).with_for_update()
+    ).first()
+
     membership = db.scalar(
         select(MatterMembership).where(
             MatterMembership.matter_id == ctx.matter.id,
@@ -141,6 +146,37 @@ def remove_matter_member(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Active matter membership not found.",
         )
+
+    if membership.role == "partner":
+        active_partner_count = db.scalar(
+            select(func.count())
+            .select_from(MatterMembership)
+            .where(
+                MatterMembership.matter_id == ctx.matter.id,
+                MatterMembership.role == "partner",
+                MatterMembership.status == "active",
+            )
+        ) or 0
+        if active_partner_count <= 1:
+            record_audit_event(
+                db,
+                actor_user_id=user.id,
+                firm_id=ctx.matter.firm_id,
+                matter_id=ctx.matter.id,
+                action="matter.member.removed",
+                target_type="user",
+                target_id=target_user_id,
+                outcome="denied",
+                metadata={"reason": "last_active_partner"},
+            )
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "last_partner_protected",
+                    "message": "Cannot remove the last active partner from this matter.",
+                },
+            )
 
     membership.status = "revoked"
     record_audit_event(

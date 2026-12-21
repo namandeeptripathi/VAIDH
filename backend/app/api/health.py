@@ -20,8 +20,8 @@ from app.services.storage import StorageError, load_encryption_key
 router = APIRouter(tags=["health"])
 
 
-def _check_storage_ready() -> tuple[bool, bool]:
-    """Return `(storage_dir_ready, encryption_key_ready)` without scanning blobs or leaking paths."""
+def _check_storage_ready(db: Session) -> tuple[bool, bool]:
+    """Return `(storage_ready, encryption_key_ready)` without scanning blobs or leaking paths."""
     settings = get_settings()
     key_ok = False
     try:
@@ -31,11 +31,22 @@ def _check_storage_ready() -> tuple[bool, bool]:
         key_ok = False
 
     storage_ok = False
-    try:
-        root = Path(settings.storage_root).expanduser()
-        storage_ok = root.is_dir() and os.access(root, os.R_OK | os.W_OK)
-    except OSError:
-        storage_ok = False
+    if settings.storage_backend == "database":
+        try:
+            db.execute(text("SELECT 1 FROM document_blobs LIMIT 1"))
+            storage_ok = True
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            storage_ok = False
+    else:
+        try:
+            root = Path(settings.storage_root).expanduser()
+            storage_ok = root.is_dir() and os.access(root, os.R_OK | os.W_OK)
+        except OSError:
+            storage_ok = False
 
     return storage_ok, key_ok
 
@@ -73,7 +84,7 @@ def readiness_check(response: Response, db: Session = Depends(get_db)) -> dict[s
         db_ok = False
     get_metrics().set_db_ready(db_ok)
 
-    storage_ok, key_ok = _check_storage_ready()
+    storage_ok, key_ok = _check_storage_ready(db)
     all_ok = db_ok and storage_ok and key_ok
     if not all_ok:
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
