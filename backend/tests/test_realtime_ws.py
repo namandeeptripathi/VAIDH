@@ -305,3 +305,52 @@ def test_migration_0007_adds_and_drops_sync_seq(
     cols_reup = {c["name"] for c in inspect(eng3).get_columns("editable_documents")}
     assert "sync_seq" in cols_reup
     eng3.dispose()
+
+
+def test_ws_origin_allowed_normalization_and_strict_rejections(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from app.realtime.ws import _origin_allowed
+
+    expected = "https://vaidh-kappa.vercel.app"
+    # Exact match, case normalization, and trailing slash handling.
+    assert _origin_allowed(SimpleNamespace(headers={"origin": "https://vaidh-kappa.vercel.app"}), expected) is True
+    assert _origin_allowed(SimpleNamespace(headers={"origin": "HTTPS://VAIDH-KAPPA.VERCEL.APP"}), expected) is True
+    assert _origin_allowed(SimpleNamespace(headers={"origin": "https://vaidh-kappa.vercel.app/"}), expected) is True
+    assert _origin_allowed(SimpleNamespace(headers={"origin": "https://vaidh-kappa.vercel.app"}), expected + "/") is True
+
+    # Reject different host, different scheme, missing Origin, and null Origin.
+    assert _origin_allowed(SimpleNamespace(headers={"origin": "https://evil.example"}), expected) is False
+    assert _origin_allowed(SimpleNamespace(headers={"origin": "http://vaidh-kappa.vercel.app"}), expected) is False
+    assert _origin_allowed(SimpleNamespace(headers={}), expected) is False
+    assert _origin_allowed(SimpleNamespace(headers={"origin": "null"}), expected) is False
+
+    # End-to-end WebSocket handshake with normalized Origin and strict rejections.
+    monkeypatch.setenv("VAIDH_FRONTEND_ORIGIN", "https://vaidh-kappa.vercel.app/")
+    login_as(client, MAYA)
+    doc = _create_editable_doc(client)
+
+    with client.websocket_connect(
+        f"/api/v1/ws/editable-documents/{doc['id']}",
+        headers={"Origin": "HTTPS://VAIDH-KAPPA.VERCEL.APP"},
+    ) as ws:
+        snapshot = ws.receive_json()
+        assert snapshot["type"] == "presence_snapshot"
+
+    with pytest.raises(WebSocketDisconnect) as exc_scheme:
+        with client.websocket_connect(
+            f"/api/v1/ws/editable-documents/{doc['id']}",
+            headers={"Origin": "http://vaidh-kappa.vercel.app"},
+        ):
+            pass
+    assert exc_scheme.value.code == WS_CLOSE_UNAUTHORIZED
+
+    with pytest.raises(WebSocketDisconnect) as exc_host:
+        with client.websocket_connect(
+            f"/api/v1/ws/editable-documents/{doc['id']}",
+            headers={"Origin": "https://vaidh-kappa.vercel.app.evil.example"},
+        ):
+            pass
+    assert exc_host.value.code == WS_CLOSE_UNAUTHORIZED

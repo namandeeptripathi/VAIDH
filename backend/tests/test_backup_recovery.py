@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import subprocess
 from unittest.mock import patch
 
 from alembic import command
@@ -19,13 +20,14 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
 from app.config import get_settings
-from app.models.document import Document
+from app.models.document import Document, DocumentBlob
 from app.seed import seed_database
 from app.observability.metrics import get_metrics
 from app.services.backup import (
     BackupArtifact,
     BackupError,
     BackupLockedError,
+    _pg_env_and_args,
     backup_encrypted_blobs,
     backup_lock,
     backup_postgres,
@@ -42,6 +44,7 @@ from app.services.backup import (
 from app.services.storage import (
     EncryptedFileStorage,
     StorageBusyError,
+    StorageIntegrityError,
     UnknownKeyError,
     blob_mutation_lock,
 )
@@ -445,3 +448,340 @@ def test_coordinated_backup_orchestrator_manifest_retention_metrics_and_webhook(
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize(
+    "raw_url",
+    [
+        "postgres://u%5F1:p%40ss%2Fword%25@db.example:5432/vaidh_db?connect_timeout=10&sslmode=require",
+        "postgresql://u%5F1:p%40ss%2Fword%25@db.example:5432/vaidh_db?connect_timeout=10&sslmode=require",
+        "postgresql+psycopg://u%5F1:p%40ss%2Fword%25@db.example:5432/vaidh_db?connect_timeout=10&sslmode=require",
+    ],
+)
+def test_pg_env_and_args_normalizes_schemes_preserves_credentials_and_forwards_sslmode(
+    raw_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PGSSLMODE", raising=False)
+    monkeypatch.delenv("PGPASSWORD", raising=False)
+
+    env, args = _pg_env_and_args(raw_url)
+    assert env["PGPASSWORD"] == "p@ss/word%"
+    assert env["PGSSLMODE"] == "require"
+    assert args == ["-h", "db.example", "-p", "5432", "-U", "u_1", "-d", "vaidh_db"]
+    # Credentials must never appear in CLI args.
+    joined_args = " ".join(args)
+    assert "p@ss/word%" not in joined_args
+    assert "p%40ss" not in joined_args
+
+
+@pytest.mark.parametrize("sslmode", ["require", "verify-full", "prefer", "disable"])
+def test_pg_env_and_args_forwards_all_supported_sslmodes(
+    sslmode: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PGSSLMODE", raising=False)
+    env, _args = _pg_env_and_args(
+        f"postgres://user:secretpw@db.example:5432/vaidh_db?sslmode={sslmode}&application_name=vaidh"
+    )
+    assert env["PGSSLMODE"] == sslmode
+    assert env["PGPASSWORD"] == "secretpw"
+
+
+def test_pg_env_and_args_preserves_behavior_when_sslmode_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PGSSLMODE", raising=False)
+    env, args = _pg_env_and_args("postgresql://user:secretpw@db.example:5432/vaidh_db?connect_timeout=10")
+    assert "PGSSLMODE" not in env
+    assert env["PGPASSWORD"] == "secretpw"
+    assert args == ["-h", "db.example", "-p", "5432", "-U", "user", "-d", "vaidh_db"]
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "sqlite:///tmp/local_secret.db",
+        "mysql://user:super-secret-pw@db.example:3306/vaidh",
+        "not-a-valid-url-super-secret-pw",
+        "",
+    ],
+)
+def test_pg_env_and_args_rejects_unsupported_schemes_without_leaking_credentials(
+    bad_url: str,
+) -> None:
+    with pytest.raises(BackupError) as exc_info:
+        _pg_env_and_args(bad_url)
+    msg = str(exc_info.value)
+    assert "super-secret-pw" not in msg
+    assert "user" not in msg
+
+
+@pytest.mark.skipif(
+    not PG_TEST_URL,
+    reason="VAIDH_TEST_POSTGRES_URL not set; skipping real PostgreSQL database-mode backup/restore drill.",
+)
+def test_real_postgres_database_mode_backup_and_restore_drill(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Full disposable backup & restore drill in production VAIDH_STORAGE_BACKEND=database mode."""
+    src_url = make_url(PG_TEST_URL)
+    assert src_url.drivername.startswith("postgresql")
+    assert "test" in (src_url.database or "").lower()
+
+    restore_url = os.environ.get("VAIDH_TEST_POSTGRES_RESTORE_URL", "").strip()
+    if not restore_url:
+        restore_url = str(src_url.set(database="vaidh_pg_restore_test"))
+
+    monkeypatch.setenv("VAIDH_STORAGE_BACKEND", "database")
+
+    # 1. Migrate source DB to head and ensure clean documents/document_blobs state in test DB.
+    cfg = Config(str(BACKEND_DIR / "alembic.ini"))
+    cfg.set_main_option("script_location", str(BACKEND_DIR / "alembic"))
+    cfg.set_main_option("sqlalchemy.url", PG_TEST_URL)
+    with patch.dict(os.environ, {"VAIDH_DATABASE_URL": PG_TEST_URL}):
+        command.upgrade(cfg, "head")
+
+    key_v1 = secrets.token_bytes(32)
+    key_v2 = secrets.token_bytes(32)
+    wrong_key = secrets.token_bytes(32)
+    unused_root = tmp_path / "unused_storage_root"
+    old_plaintext = b"historical confidential agreement in document_blobs"
+    new_plaintext = b"active confidential agreement in document_blobs"
+
+    src_engine = create_engine(PG_TEST_URL, future=True)
+    SessionMaker = sessionmaker(bind=src_engine, autoflush=False, autocommit=False)
+    try:
+        with SessionMaker() as db:
+            seed_database(db, demo_password=get_settings().demo_password)
+            db.execute(text("DELETE FROM document_blobs;"))
+            db.execute(text("DELETE FROM documents;"))
+            db.commit()
+
+            s_v1 = EncryptedFileStorage(
+                root_dir=unused_root,
+                key=key_v1,
+                key_id="db-drill-key-v1",
+                backend="database",
+            )
+            s_v2 = EncryptedFileStorage(
+                root_dir=unused_root,
+                key=key_v2,
+                key_id="db-drill-key-v2",
+                key_ring={"db-drill-key-v1": key_v1},
+                backend="database",
+            )
+
+            blob_old = s_v1.put_bytes(
+                old_plaintext,
+                document_id="DOC-DB-OLD",
+                matter_id="A-ACQ-001",
+                firm_id="FIRM-A",
+                db=db,
+            )
+            blob_new = s_v2.put_bytes(
+                new_plaintext,
+                document_id="DOC-DB-NEW",
+                matter_id="A-ACQ-001",
+                firm_id="FIRM-A",
+                db=db,
+            )
+
+            db.add_all(
+                [
+                    Document(
+                        id="DOC-DB-OLD",
+                        firm_id="FIRM-A",
+                        matter_id="A-ACQ-001",
+                        original_filename="db_old.pdf",
+                        display_name="db_old.pdf",
+                        storage_key=blob_old.storage_key,
+                        detected_mime_type="application/pdf",
+                        detected_file_type="pdf",
+                        size_bytes=blob_old.size_bytes,
+                        sha256_checksum=blob_old.sha256_checksum,
+                        encryption_algorithm=blob_old.algorithm,
+                        encryption_key_id=blob_old.key_id,
+                        encryption_nonce_b64=blob_old.nonce_b64,
+                        status="active",
+                        extraction_status="indexed",
+                        uploaded_by="A-PARTNER",
+                    ),
+                    Document(
+                        id="DOC-DB-NEW",
+                        firm_id="FIRM-A",
+                        matter_id="A-ACQ-001",
+                        original_filename="db_new.pdf",
+                        display_name="db_new.pdf",
+                        storage_key=blob_new.storage_key,
+                        detected_mime_type="application/pdf",
+                        detected_file_type="pdf",
+                        size_bytes=blob_new.size_bytes,
+                        sha256_checksum=blob_new.sha256_checksum,
+                        encryption_algorithm=blob_new.algorithm,
+                        encryption_key_id=blob_new.key_id,
+                        encryption_nonce_b64=blob_new.nonce_b64,
+                        status="active",
+                        extraction_status="indexed",
+                        uploaded_by="A-PARTNER",
+                    ),
+                ]
+            )
+            db.flush()
+            s_v1.attach_document(blob_old.storage_key, "DOC-DB-OLD", db)
+            s_v2.attach_document(blob_new.storage_key, "DOC-DB-NEW", db)
+            db.commit()
+
+            stored_old = db.get(DocumentBlob, blob_old.storage_key)
+            assert stored_old is not None
+            assert old_plaintext not in bytes(stored_old.ciphertext)
+            assert not unused_root.exists()
+
+        # 2. Execute real coordinated backup in database mode (no pg_dump/storage mocks).
+        backup_dir = tmp_path / "coordinated_db_backups"
+        key_backup_dir = tmp_path / "keys_isolated"
+        coord = run_coordinated_backup(
+            database_url=PG_TEST_URL,
+            storage_root=unused_root,
+            backup_dir=backup_dir,
+            storage_backend="database",
+        )
+        assert coord["status"] == "complete"
+        manifest = json.loads(Path(coord["manifest_path"]).read_text(encoding="utf-8"))
+        assert manifest["storage_backend"] == "database"
+        assert manifest["blob_storage"] == "included_in_database_dump"
+        assert manifest["blob_filename"] is None
+        dump_path = backup_dir / manifest["db_filename"]
+        assert dump_path.is_file()
+
+        # Verify dump TOC includes document_blobs table data.
+        pg_restore_bin = shutil.which("pg_restore")
+        assert pg_restore_bin is not None
+        toc = subprocess.run(
+            [pg_restore_bin, "--list", str(dump_path)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "document_blobs" in toc.stdout
+
+        inv_path = export_key_inventory(
+            active_key_id="db-drill-key-v2",
+            active_key_b64=base64.b64encode(key_v2).decode("ascii"),
+            previous_keys_json=json.dumps({"db-drill-key-v1": base64.b64encode(key_v1).decode("ascii")}),
+            key_backup_dir=key_backup_dir,
+            disallowed_dirs=(backup_dir,),
+        )
+
+        # 3. Restore dump into separate disposable restore PostgreSQL DB.
+        restore_postgres_dump(dump_path=dump_path, target_database_url=restore_url)
+
+        inv = json.loads(inv_path.read_text(encoding="utf-8"))
+        active_kid = inv["active_key_id"]
+        active_key = base64.b64decode(inv["keys_b64"][active_kid])
+        prev_ring = {k: base64.b64decode(v) for k, v in inv["keys_b64"].items() if k != active_kid}
+        restored_storage = EncryptedFileStorage(
+            root_dir=unused_root,
+            key=active_key,
+            key_id=active_kid,
+            key_ring=prev_ring,
+            backend="database",
+        )
+
+        # 4. Verify alembic revision, blob integrity, key-ring decryption, and exact plaintext.
+        verify_result = verify_restored_documents(
+            database_url=restore_url,
+            storage_root=unused_root,
+            storage=restored_storage,
+            expected_alembic_revision="0010_document_blobs",
+        )
+        assert verify_result["alembic_revision"] == "0010_document_blobs"
+        assert verify_result["verified_documents"] == 2
+
+        restore_engine = create_engine(restore_url, future=True)
+        RestoreSession = sessionmaker(bind=restore_engine, autoflush=False, autocommit=False)
+        try:
+            with RestoreSession() as rdb:
+                restored_old = rdb.get(Document, "DOC-DB-OLD")
+                restored_new = rdb.get(Document, "DOC-DB-NEW")
+                assert restored_old is not None and restored_new is not None
+                assert (
+                    restored_storage.get_bytes(
+                        restored_old.storage_key,
+                        nonce_b64=restored_old.encryption_nonce_b64,
+                        document_id=restored_old.id,
+                        matter_id=restored_old.matter_id,
+                        firm_id=restored_old.firm_id,
+                        expected_sha256=restored_old.sha256_checksum,
+                        key_id=restored_old.encryption_key_id,
+                        db=rdb,
+                    )
+                    == old_plaintext
+                )
+                assert (
+                    restored_storage.get_bytes(
+                        restored_new.storage_key,
+                        nonce_b64=restored_new.encryption_nonce_b64,
+                        document_id=restored_new.id,
+                        matter_id=restored_new.matter_id,
+                        firm_id=restored_new.firm_id,
+                        expected_sha256=restored_new.sha256_checksum,
+                        key_id=restored_new.encryption_key_id,
+                        db=rdb,
+                    )
+                    == new_plaintext
+                )
+
+            # 5. Missing historical key and wrong active key must fail closed.
+            missing_hist_storage = EncryptedFileStorage(
+                root_dir=unused_root,
+                key=active_key,
+                key_id=active_kid,
+                backend="database",
+            )
+            with pytest.raises(UnknownKeyError, match="db-drill-key-v1"):
+                verify_restored_documents(
+                    database_url=restore_url,
+                    storage_root=unused_root,
+                    storage=missing_hist_storage,
+                    expected_alembic_revision="0010_document_blobs",
+                )
+
+            wrong_key_storage = EncryptedFileStorage(
+                root_dir=unused_root,
+                key=wrong_key,
+                key_id=active_kid,
+                key_ring=prev_ring,
+                backend="database",
+            )
+            with pytest.raises(StorageIntegrityError, match="decryption"):
+                verify_restored_documents(
+                    database_url=restore_url,
+                    storage_root=unused_root,
+                    storage=wrong_key_storage,
+                    expected_alembic_revision="0010_document_blobs",
+                )
+
+            # 6. Checksum mismatch on restored DB row must fail closed.
+            with RestoreSession() as rdb:
+                rdb.execute(
+                    text("UPDATE documents SET sha256_checksum = :bad WHERE id = 'DOC-DB-NEW';"),
+                    {"bad": "0" * 64},
+                )
+                rdb.commit()
+            with pytest.raises(StorageIntegrityError, match="checksum"):
+                verify_restored_documents(
+                    database_url=restore_url,
+                    storage_root=unused_root,
+                    storage=restored_storage,
+                    expected_alembic_revision="0010_document_blobs",
+                )
+        finally:
+            restore_engine.dispose()
+    finally:
+        with SessionMaker() as cleanup_db:
+            cleanup_db.execute(text("DELETE FROM document_blobs;"))
+            cleanup_db.execute(text("DELETE FROM documents;"))
+            cleanup_db.commit()
+        src_engine.dispose()

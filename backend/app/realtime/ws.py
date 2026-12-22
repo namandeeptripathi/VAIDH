@@ -36,6 +36,7 @@ from app.realtime.schemas import (
 )
 from app.security.auth import get_session_by_token
 from app.security.authorization import AuthorizationService, MatterAction
+from app.security.csrf import origin_matches
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["realtime"])
@@ -47,7 +48,7 @@ def _origin_allowed(websocket: WebSocket, expected_origin: str) -> bool:
     origin = websocket.headers.get("origin")
     if not origin:
         return False
-    return origin.rstrip("/") == expected_origin.rstrip("/")
+    return origin_matches(origin, expected_origin)
 
 
 def _open_session_for_ws(websocket: WebSocket) -> Session:

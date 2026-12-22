@@ -106,12 +106,21 @@ def backup_lock(lock_dir: Path) -> Iterator[None]:
 
 def _pg_env_and_args(database_url: str) -> tuple[dict[str, str], list[str]]:
     """Build sanitized subprocess env and CLI args without leaking passwords on argv."""
-    url = make_url(database_url)
+    normalized_url = normalize_database_url(database_url)
+    try:
+        url = make_url(normalized_url)
+    except Exception:
+        raise BackupError("PostgreSQL backup requires a valid postgresql:// database URL.") from None
     if not url.drivername.startswith("postgresql"):
         raise BackupError("PostgreSQL backup requires a postgresql:// database URL.")
     env = os.environ.copy()
     if url.password:
         env["PGPASSWORD"] = url.password
+    sslmode = url.query.get("sslmode")
+    if isinstance(sslmode, (list, tuple)):
+        sslmode = sslmode[-1] if sslmode else None
+    if isinstance(sslmode, str) and sslmode.strip():
+        env["PGSSLMODE"] = sslmode.strip()
     args: list[str] = []
     if url.host:
         args.extend(["-h", url.host])
@@ -392,7 +401,10 @@ def prune_backups(*, backup_dir: Path, prefix: str, suffix: str, keep_count: int
 def restore_postgres_dump(*, dump_path: Path, target_database_url: str) -> None:
     """Restore a verified dump into a disposable target PostgreSQL database only."""
     verify_postgres_dump(dump_path)
-    url = make_url(target_database_url)
+    try:
+        url = make_url(normalize_database_url(target_database_url))
+    except Exception:
+        raise BackupError("PostgreSQL restore requires a valid postgresql:// database URL.") from None
     db_name = (url.database or "").lower()
     if "test" not in db_name and "restore" not in db_name:
         raise BackupError(

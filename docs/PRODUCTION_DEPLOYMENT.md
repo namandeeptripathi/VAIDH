@@ -101,7 +101,7 @@ See [SECURITY_AND_ENGINEERING.md](file:///Users/apple/Desktop/VAIDH/docs/SECURIT
 - **Outbound email:** Password-reset foundation exists (`password_reset_tokens`), but no SMTP/email provider is configured.
 - **No external KMS:** Keys are supplied via runtime env/secret injection.
 - **No full observability stack:** Structured JSON logging, request IDs, `/api/v1/metrics`, and `/api/v1/health/ready` exist, but external log/metric aggregation and alerting infrastructure are not provisioned in this repository.
-- **Frontend dependency advisories:** `npm audit` reports `postcss` (high, transitive via `next@15.5.31`) and `next` (moderate, direct); fix requires a major upgrade to `next@16.x` (tracked separately, not force-upgraded).
+- **Frontend dependency audit:** Latest local `npm audit` (with `next@15.5.31` and `postcss@8.5.35` override) reported 0 vulnerabilities across 113 dependencies. Re-run `npm audit` regularly in CI and before releases, as new advisories can be published at any time.
 
 ---
 
