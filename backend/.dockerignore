@@ -11,5 +11,4 @@ __pycache__/
 *.key
 tests/
 scripts/
-uv.lock
 .git/
