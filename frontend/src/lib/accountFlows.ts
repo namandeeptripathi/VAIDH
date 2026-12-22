@@ -125,6 +125,7 @@ export function validatePasswordResetConfirm(params: {
   token: string;
   newPassword: string;
   confirmPassword: string;
+  email?: string;
 }): ValidationResult<{ token: string; newPassword: string }> {
   const token = params.token.trim();
   if (token.length < PASSWORD_RESET_TOKEN_MIN_LENGTH || token.length > 255) {
@@ -133,14 +134,9 @@ export function validatePasswordResetConfirm(params: {
       error: `Reset token must be between ${PASSWORD_RESET_TOKEN_MIN_LENGTH} and 255 characters.`,
     };
   }
-  if (
-    params.newPassword.length < PASSWORD_RESET_MIN_LENGTH ||
-    params.newPassword.length > 255
-  ) {
-    return {
-      ok: false,
-      error: `New password must be between ${PASSWORD_RESET_MIN_LENGTH} and 255 characters.`,
-    };
+  const pwError = validatePasswordStrength(params.newPassword, params.email);
+  if (pwError) {
+    return { ok: false, error: pwError };
   }
   if (params.newPassword !== params.confirmPassword) {
     return { ok: false, error: "Passwords do not match." };

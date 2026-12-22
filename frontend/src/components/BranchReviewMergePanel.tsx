@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useCallback, useEffect, useState } from "react";
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, api } from "@/lib/api";
 import {
   arePreviewRevisionsCurrent,
@@ -30,7 +30,7 @@ interface BranchReviewMergePanelProps {
   canComment: boolean;
   canApprove: boolean;
   canMerge: boolean;
-  onSelectBranch: (branchId: string) => void;
+  onSelectBranch: (branchId: string, opts?: { skipConfirm?: boolean }) => Promise<void>;
   onRefreshAll: () => Promise<void>;
   refreshTick?: number;
   embedded?: boolean;
@@ -130,18 +130,26 @@ export function BranchReviewMergePanel({
     }
   }, [defaultBranch, nonDefaultActive, reviewSourceId, reviewTargetId, mergeSourceId, mergeTargetId]);
 
+  const selectedReviewIdRef = useRef<string | null>(selectedReviewId);
+  useEffect(() => {
+    selectedReviewIdRef.current = selectedReviewId;
+  }, [selectedReviewId]);
+
   const loadReviews = useCallback(async () => {
     try {
       const list = await api.listReviews(editableDocId);
       setReviews(list);
-      if (selectedReviewId) {
-        const detail = await api.getReview(selectedReviewId);
-        setReviewDetail(detail);
+      const currentSelectedId = selectedReviewIdRef.current;
+      if (currentSelectedId) {
+        const detail = await api.getReview(currentSelectedId);
+        if (selectedReviewIdRef.current === currentSelectedId) {
+          setReviewDetail(detail);
+        }
       }
     } catch {
       // Ignore transient refresh errors here; user actions display explicit errors.
     }
-  }, [editableDocId, selectedReviewId]);
+  }, [editableDocId]);
 
   const loadMerges = useCallback(async () => {
     try {
@@ -183,6 +191,7 @@ export function BranchReviewMergePanel({
     opts?: { preserveResolvedHash?: string },
   ) => {
     setSelectedReviewId(reviewId);
+    selectedReviewIdRef.current = reviewId;
     if (opts?.preserveResolvedHash !== undefined) {
       setDecisionResolvedHash(opts.preserveResolvedHash);
       setDecisionResolvedHashReviewId(reviewId);
@@ -193,12 +202,16 @@ export function BranchReviewMergePanel({
     setBanner(null);
     try {
       const detail = await api.getReview(reviewId);
-      setReviewDetail(detail);
+      if (selectedReviewIdRef.current === reviewId) {
+        setReviewDetail(detail);
+      }
     } catch (err) {
-      setBanner({
-        kind: "err",
-        text: err instanceof ApiError ? err.message : "Failed to load review details.",
-      });
+      if (selectedReviewIdRef.current === reviewId) {
+        setBanner({
+          kind: "err",
+          text: err instanceof ApiError ? err.message : "Failed to load review details.",
+        });
+      }
     }
   };
 
@@ -213,8 +226,7 @@ export function BranchReviewMergePanel({
         base_revision_id: newBranchBaseRev,
       });
       setNewBranchName("");
-      await onRefreshAll();
-      onSelectBranch(created.id);
+      await onSelectBranch(created.id);
       setBanner({
         kind: "ok",
         text: `Created branch '${created.name}' from rev #${created.base_revision_number ?? "?"}.`,
@@ -477,8 +489,11 @@ export function BranchReviewMergePanel({
       setMergePreview(null);
       setResolutions({});
       clearResolvedHash();
-      await Promise.all([onRefreshAll(), loadReviews(), loadMerges()]);
-      onSelectBranch(result.merge_record.target_branch_id);
+      await Promise.all([
+        onSelectBranch(result.merge_record.target_branch_id),
+        loadReviews(),
+        loadMerges(),
+      ]);
       setBanner({
         kind: "ok",
         text: `Merged into rev #${result.merged_revision.revision_number} (${result.merge_record.conflict_count} conflicts resolved).`,

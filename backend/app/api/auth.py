@@ -563,11 +563,17 @@ def confirm_password_reset(
             headers={"Retry-After": str(retry_after)},
         )
 
-    succeeded, revoked_session_ids = consume_password_reset_token(
-        db,
-        raw_token=payload.token,
-        new_password=payload.new_password,
-    )
+    try:
+        succeeded, revoked_session_ids = consume_password_reset_token(
+            db,
+            raw_token=payload.token,
+            new_password=payload.new_password,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from None
     if not succeeded:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

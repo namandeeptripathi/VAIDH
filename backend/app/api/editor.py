@@ -597,6 +597,7 @@ def save_revision(
     canonical = canonical_content_json(payload.content)
     content_sha256 = compute_content_sha256(canonical)
     idem_key = payload.idempotency_key.strip() if payload.idempotency_key else None
+    main_branch = ensure_default_branch(db, editable_doc)
 
     # 1. Check idempotency key first so safe retries never create duplicate revisions.
     if idem_key:
@@ -610,6 +611,7 @@ def save_revision(
             if (
                 existing.parent_revision_id != payload.base_revision_id
                 or existing.content_sha256 != content_sha256
+                or (main_branch is not None and existing.branch_id != main_branch.id)
             ):
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
@@ -692,7 +694,6 @@ def save_revision(
         content=payload.content,
     )
 
-    main_branch = ensure_default_branch(db, editable_doc)
     new_rev = DocumentRevision(
         id=new_revision_id,
         editable_document_id=editable_doc.id,
@@ -802,6 +803,7 @@ def save_revision(
                 if (
                     existing.parent_revision_id == payload.base_revision_id
                     and existing.content_sha256 == content_sha256
+                    and (main_branch is None or existing.branch_id == main_branch.id)
                 ):
                     response.status_code = status.HTTP_200_OK
                     author_names = _user_name_map(db, {existing.author_id})
@@ -861,6 +863,55 @@ def save_revision(
 # --- Comments (encrypted at rest, anchored to revision & optional block_id) ---
 
 
+def _resolve_anchor_blocks_for_revision(
+    db: Session,
+    storage: EncryptedFileStorage,
+    editable_doc: EditableDocument,
+    rev: DocumentRevision | None,
+    *,
+    cache: dict[str, set[str]] | None = None,
+) -> set[str]:
+    """Resolve current block IDs on the branch owning `rev` (never trusting client branch IDs).
+
+    For revisions belonging to a branch of `editable_doc`, validates against that
+    branch's `head_revision_id`. Falls back to `editable_doc.current_revision_id`
+    only for default/legacy revisions without a branch assignment.
+    """
+    head_rev_id: str | None = editable_doc.current_revision_id
+    if rev is not None and rev.editable_document_id == editable_doc.id and rev.branch_id:
+        branch = db.get(DocumentBranch, rev.branch_id)
+        if branch is not None and branch.editable_document_id == editable_doc.id and branch.head_revision_id:
+            head_rev_id = branch.head_revision_id
+
+    if not head_rev_id:
+        return set()
+    if cache is not None and head_rev_id in cache:
+        return cache[head_rev_id]
+
+    head_rev = db.get(DocumentRevision, head_rev_id)
+    if head_rev is None or head_rev.editable_document_id != editable_doc.id:
+        if cache is not None:
+            cache[head_rev_id] = set()
+        return set()
+
+    try:
+        blocks = get_block_ids(decrypt_revision_content(storage, head_rev))
+    except (StorageError, StorageIntegrityError, ValueError) as exc:
+        logger.error(
+            "Failed to decrypt or verify document revision %s (%s).",
+            head_rev.id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Document content integrity check failed.",
+        ) from None
+
+    if cache is not None:
+        cache[head_rev_id] = blocks
+    return blocks
+
+
 @router.get(
     "/editable-documents/{editable_document_id}/comments",
     response_model=list[CommentItem],
@@ -884,33 +935,34 @@ def list_comments(
         response.headers["Cache-Control"] = "no-store"
         return []
 
-    current_rev = (
-        db.get(DocumentRevision, editable_doc.current_revision_id)
-        if editable_doc.current_revision_id
-        else None
-    )
-    current_blocks = (
-        get_block_ids(decrypt_revision_content(storage, current_rev))
-        if current_rev
-        else set()
-    )
     rev_ids = {c.revision_id for c in comments}
-    rev_map = {
-        r.id: r.revision_number
-        for r in db.scalars(select(DocumentRevision).where(DocumentRevision.id.in_(rev_ids))).all()
-    }
+    rev_rows = db.scalars(select(DocumentRevision).where(DocumentRevision.id.in_(rev_ids))).all()
+    rev_obj_map = {r.id: r for r in rev_rows}
+    rev_map = {r.id: r.revision_number for r in rev_rows}
+    anchor_cache: dict[str, set[str]] = {}
     author_names = _user_name_map(db, {c.author_id for c in comments})
 
     items: list[CommentItem] = []
     for c in comments:
         try:
             body = decrypt_comment_body(storage, c)
-        except (StorageError, StorageIntegrityError) as exc:
-            logger.error("Failed to decrypt comment %s.", c.id)
+        except (StorageError, StorageIntegrityError, ValueError) as exc:
+            logger.error("Failed to decrypt comment %s (%s).", c.id, type(exc).__name__)
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Comment integrity check failed.",
-            ) from exc
+            ) from None
+        anchor_blocks = (
+            set()
+            if c.block_id is None
+            else _resolve_anchor_blocks_for_revision(
+                db,
+                storage,
+                editable_doc,
+                rev_obj_map.get(c.revision_id),
+                cache=anchor_cache,
+            )
+        )
         items.append(
             CommentItem(
                 id=c.id,
@@ -925,7 +977,7 @@ def list_comments(
                 resolved_by=c.resolved_by,
                 resolved_at=c.resolved_at,
                 anchor_present_in_current=(
-                    True if c.block_id is None else c.block_id in current_blocks
+                    True if c.block_id is None else c.block_id in anchor_blocks
                 ),
                 created_at=c.created_at,
                 updated_at=c.updated_at,
@@ -960,6 +1012,11 @@ def create_comment(
     body = payload.body.strip()
     if not body:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Comment cannot be blank.")
+
+    # Verify/decrypt the comment revision's branch head BEFORE mutating DB, committing, or publishing WS events.
+    current_blocks = _resolve_anchor_blocks_for_revision(
+        db, storage, editable_doc, rev
+    )
 
     block_id = payload.block_id.strip() if payload.block_id and payload.block_id.strip() else None
     comment_id = str(uuid.uuid4())
@@ -1012,16 +1069,6 @@ def create_comment(
         ),
     )
 
-    current_rev = (
-        db.get(DocumentRevision, editable_doc.current_revision_id)
-        if editable_doc.current_revision_id
-        else None
-    )
-    current_blocks = (
-        get_block_ids(decrypt_revision_content(storage, current_rev))
-        if current_rev
-        else set()
-    )
     response.headers["Cache-Control"] = "no-store"
     return CommentItem(
         id=comment.id,
@@ -1054,6 +1101,27 @@ def _set_comment_status(
     AuthorizationService(db).require_matter_action(user, comment.matter_id, MatterAction.COMMENT)
     editable_doc = db.get(EditableDocument, comment.editable_document_id)
     rev = db.get(DocumentRevision, comment.revision_id)
+
+    # Verify/decrypt the comment revision's branch head and comment body BEFORE mutating DB,
+    # committing, or publishing WebSocket events.
+    current_blocks = (
+        _resolve_anchor_blocks_for_revision(db, storage, editable_doc, rev)
+        if editable_doc is not None
+        else set()
+    )
+    try:
+        body = decrypt_comment_body(storage, comment)
+    except (StorageError, StorageIntegrityError, ValueError) as exc:
+        logger.error(
+            "Failed to decrypt comment %s (%s).",
+            comment.id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Comment integrity check failed.",
+        ) from None
+
     now = _utcnow()
     comment.status = new_status
     comment.resolved_by = user.id if new_status == "resolved" else None
@@ -1084,18 +1152,7 @@ def _set_comment_status(
         ),
     )
 
-    current_rev = (
-        db.get(DocumentRevision, editable_doc.current_revision_id)
-        if editable_doc and editable_doc.current_revision_id
-        else None
-    )
-    current_blocks = (
-        get_block_ids(decrypt_revision_content(storage, current_rev))
-        if current_rev
-        else set()
-    )
     author_names = _user_name_map(db, {comment.author_id})
-    body = decrypt_comment_body(storage, comment)
     return CommentItem(
         id=comment.id,
         editable_document_id=comment.editable_document_id,

@@ -6,7 +6,7 @@ from collections import deque
 from datetime import datetime, timezone
 import uuid
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.models.branching import DocumentBranch, ReviewRequest
@@ -102,14 +102,23 @@ def supersede_approved_reviews_for_branch(
     source_branch_id: str,
     new_revision_id: str,
 ) -> None:
-    """Ensure prior approvals never silently carry over to a newer branch revision."""
+    """Ensure prior approvals never silently carry over when a source or target branch advances."""
     now = utcnow()
     db.execute(
         update(ReviewRequest)
         .where(
-            ReviewRequest.source_branch_id == source_branch_id,
             ReviewRequest.status == "approved",
-            ReviewRequest.source_revision_id != new_revision_id,
+            or_(
+                and_(
+                    ReviewRequest.source_branch_id == source_branch_id,
+                    ReviewRequest.source_revision_id != new_revision_id,
+                ),
+                and_(
+                    ReviewRequest.target_branch_id == source_branch_id,
+                    ReviewRequest.target_revision_id != new_revision_id,
+                ),
+            ),
         )
         .values(status="superseded", updated_at=now)
+        .execution_options(synchronize_session=False)
     )

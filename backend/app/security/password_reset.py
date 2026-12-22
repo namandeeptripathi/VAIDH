@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.models.identity import PasswordResetToken, User, UserSession
 from app.security.audit import record_audit_event
-from app.security.passwords import hash_password
+from app.security.passwords import hash_password, validate_password_strength
 from app.security.tokens import generate_token, hash_token
 
 
@@ -82,6 +82,22 @@ def consume_password_reset_token(
         db.commit()
         return False, []
 
+    user = db.get(User, row.user_id)
+    if user is None or not user.is_active:
+        record_audit_event(
+            db,
+            actor_user_id=row.user_id,
+            action="auth.password_reset.confirm",
+            outcome="failed",
+            metadata={"reason": "invalid_or_expired_token"},
+        )
+        db.commit()
+        return False, []
+
+    pw_error = validate_password_strength(new_password, email=user.email)
+    if pw_error is not None:
+        raise ValueError(pw_error)
+
     # Atomic single-use CAS claim prevents replay and concurrent double-redemption.
     claim = db.execute(
         update(PasswordResetToken)
@@ -91,13 +107,9 @@ def consume_password_reset_token(
             PasswordResetToken.expires_at > now,
         )
         .values(used_at=now)
+        .execution_options(synchronize_session=False)
     )
     if claim.rowcount != 1:
-        db.rollback()
-        return False, []
-
-    user = db.get(User, row.user_id)
-    if user is None or not user.is_active:
         db.rollback()
         return False, []
 

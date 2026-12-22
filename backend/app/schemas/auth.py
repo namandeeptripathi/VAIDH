@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from app.security.passwords import validate_password_strength
 
 
 class LoginRequest(BaseModel):
@@ -64,6 +66,14 @@ class PasswordResetRequest(BaseModel):
 class PasswordResetConfirmRequest(BaseModel):
     token: str = Field(min_length=16, max_length=255)
     new_password: str = Field(min_length=12, max_length=255)
+
+    @field_validator("new_password")
+    @classmethod
+    def _validate_new_password(cls, value: str) -> str:
+        error = validate_password_strength(value)
+        if error is not None:
+            raise ValueError(error)
+        return value
 
 
 class PasswordResetResponse(BaseModel):

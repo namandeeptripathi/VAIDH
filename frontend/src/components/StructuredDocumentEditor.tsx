@@ -473,26 +473,56 @@ export function StructuredDocumentEditor({
     }
   }, [editableDocId, matterId]);
 
+  const branchSwitchSeqRef = useRef(0);
+
   const handleSelectBranch = useCallback(
-    async (branchId: string) => {
+    async (branchId: string, opts?: { skipConfirm?: boolean }) => {
       if (
+        !opts?.skipConfirm &&
         isDirty &&
         !window.confirm("You have unsaved changes on the current branch. Switch branch anyway?")
       ) {
+        // Refresh branch list only so any newly created branch remains selectable
+        // without discarding unsaved editor content or save buffer.
+        void api
+          .listBranches(editableDocId)
+          .then((latest) => setBranches(latest))
+          .catch(() => {});
         return;
       }
+      const reqSeq = ++branchSwitchSeqRef.current;
       setSaveState("loading");
       setStatusMessage(null);
+      setStaleNotice(null);
       setConflictInfo(null);
       try {
-        const [branchDetail, branchRevs, latestBranches] = await Promise.all([
-          api.getBranch(editableDocId, branchId),
-          api.listBranchRevisions(editableDocId, branchId),
-          api.listBranches(editableDocId),
-        ]);
+        const [branchDetail, branchRevs, latestBranches, latestComments, latestRefs] =
+          await Promise.all([
+            api.getBranch(editableDocId, branchId),
+            api.listBranchRevisions(editableDocId, branchId),
+            api.listBranches(editableDocId),
+            api.listComments(editableDocId),
+            api.listReferences(editableDocId),
+          ]);
+        if (reqSeq !== branchSwitchSeqRef.current) {
+          return;
+        }
         setBranches(latestBranches);
         setActiveBranchId(branchDetail.id);
         setRevisions(branchRevs);
+        setComments(latestComments);
+        setReferences(latestRefs);
+        if (branchDetail.is_default) {
+          setDoc((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  current_revision_id: branchDetail.head_revision.id,
+                  current_revision_number: branchDetail.head_revision.revision_number,
+                }
+              : prev,
+          );
+        }
         const loadedBlocks = cloneBlocks(branchDetail.head_revision.content.blocks);
         setBlocks(loadedBlocks);
         lastSavedCanonicalRef.current = serializeStructuredContentCanonical(loadedBlocks);
@@ -500,8 +530,12 @@ export function StructuredDocumentEditor({
         setExternalSyncNonce((n) => n + 1);
         setInspectingRevision(null);
         pendingIdempotencyKeyRef.current = null;
+        saveBufferRef.current.clear();
         setSaveState("saved");
       } catch (err) {
+        if (reqSeq !== branchSwitchSeqRef.current) {
+          return;
+        }
         setStatusMessage(err instanceof ApiError ? err.message : "Failed to load branch.");
         setSaveState("error");
       }
@@ -892,13 +926,30 @@ export function StructuredDocumentEditor({
     await loadAll();
   }
 
+  function resolveTargetRevisionId(): string | null {
+    if (inspectingRevision) {
+      return inspectingRevision.id;
+    }
+    if (baseRevisionId) {
+      return baseRevisionId;
+    }
+    const activeBranch = branches.find((b) => b.id === activeBranchId) ?? null;
+    if (activeBranch?.head_revision_id) {
+      return activeBranch.head_revision_id;
+    }
+    if (!activeBranch || activeBranch.is_default) {
+      return doc?.current_revision_id ?? null;
+    }
+    return null;
+  }
+
   async function handleAddComment(e: FormEvent) {
     e.preventDefault();
-    if (!canComment || !commentBody.trim() || !doc?.current_revision_id) return;
+    const targetRevId = resolveTargetRevisionId();
+    if (!canComment || saveState === "loading" || !commentBody.trim() || !targetRevId) return;
     setCommentBusy(true);
     setStatusMessage(null);
     try {
-      const targetRevId = inspectingRevision ? inspectingRevision.id : doc.current_revision_id;
       await api.createComment(editableDocId, {
         revision_id: targetRevId,
         block_id: commentBlockId || null,
@@ -930,12 +981,13 @@ export function StructuredDocumentEditor({
 
   async function handleAddReference(e: FormEvent) {
     e.preventDefault();
-    if (!canEdit || !refSourceDocId || !doc?.current_revision_id) return;
+    const targetRevId = resolveTargetRevisionId();
+    if (!canEdit || saveState === "loading" || !refSourceDocId || !targetRevId) return;
     setRefBusy(true);
     setStatusMessage(null);
     try {
       await api.createReference(editableDocId, {
-        revision_id: inspectingRevision ? inspectingRevision.id : doc.current_revision_id,
+        revision_id: targetRevId,
         block_id: refBlockId || null,
         source_document_id: refSourceDocId,
         source_location: refLocation.trim(),
@@ -1944,7 +1996,7 @@ export function StructuredDocumentEditor({
                   canComment={canComment}
                   canApprove={Boolean(doc.permissions.can_approve)}
                   canMerge={Boolean(doc.permissions.can_merge)}
-                  onSelectBranch={(bid) => void handleSelectBranch(bid)}
+                  onSelectBranch={handleSelectBranch}
                   onRefreshAll={loadAll}
                   refreshTick={reviewRefreshTick}
                 />

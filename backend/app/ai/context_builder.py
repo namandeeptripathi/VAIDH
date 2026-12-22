@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import logging
 from typing import Any
 
 from fastapi import HTTPException, status
@@ -27,9 +28,12 @@ from app.models.ai import AICaseInstruction
 from app.models.branching import DocumentBranch
 from app.models.document import Document
 from app.models.editor import DocumentRevision, EditableDocument
+from app.observability.metrics import get_metrics
 from app.schemas.editor import DocumentBlockSchema, StructuredContentSchema
 from app.services.editor import decrypt_revision_content
 from app.services.storage import EncryptedFileStorage, StorageError, StorageIntegrityError
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -264,18 +268,30 @@ def build_ai_context(
                 detail="Resource not found.",
             )
         for row in rows:
-            title = storage.decrypt_scoped_text(
-                row.title_ciphertext_b64,
-                nonce_b64=row.title_nonce_b64,
-                aad=ai_instruction_title_aad(row.id, row.matter_id, row.firm_id),
-                key_id=row.key_id,
-            )
-            body = storage.decrypt_scoped_text(
-                row.body_ciphertext_b64,
-                nonce_b64=row.body_nonce_b64,
-                aad=ai_instruction_body_aad(row.id, row.matter_id, row.firm_id),
-                key_id=row.key_id,
-            )
+            try:
+                title = storage.decrypt_scoped_text(
+                    row.title_ciphertext_b64,
+                    nonce_b64=row.title_nonce_b64,
+                    aad=ai_instruction_title_aad(row.id, row.matter_id, row.firm_id),
+                    key_id=row.key_id,
+                )
+                body = storage.decrypt_scoped_text(
+                    row.body_ciphertext_b64,
+                    nonce_b64=row.body_nonce_b64,
+                    aad=ai_instruction_body_aad(row.id, row.matter_id, row.firm_id),
+                    key_id=row.key_id,
+                )
+            except (StorageError, StorageIntegrityError) as exc:
+                get_metrics().inc_storage_failure()
+                logger.error(
+                    "Failed to decrypt AI case instruction %s (%s).",
+                    row.id,
+                    type(exc).__name__,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="AI record integrity check failed.",
+                ) from None
             instruction_contexts.append(
                 CaseInstructionContext(
                     id=row.id,
@@ -347,7 +363,19 @@ def build_ai_context(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Resource not found.",
             )
-        cmp_content = decrypt_revision_content(storage, cmp_rev)
+        try:
+            cmp_content = decrypt_revision_content(storage, cmp_rev)
+        except (StorageError, StorageIntegrityError, ValueError) as exc:
+            get_metrics().inc_storage_failure()
+            logger.error(
+                "Failed to decrypt AI comparison revision %s (%s).",
+                cmp_rev.id,
+                type(exc).__name__,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="AI record integrity check failed.",
+            ) from None
         comparison_blocks = list(cmp_content.blocks)
         comparison_label = f"Revision {cmp_rev.revision_number}"
     elif comparison_source_document_id:

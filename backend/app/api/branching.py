@@ -250,6 +250,36 @@ def _next_revision_number(db: Session, editable_document_id: str) -> int:
     return int(max_num or 0) + 1
 
 
+def _record_denied_workflow_event(
+    db: Session,
+    *,
+    actor_user_id: str,
+    firm_id: str,
+    matter_id: str,
+    action: str,
+    target_type: str,
+    target_id: str,
+    reason: str,
+    extra_metadata: dict[str, Any] | None = None,
+) -> None:
+    """Persist a non-sensitive denied workflow audit record (called only before mutations)."""
+    metadata: dict[str, Any] = {"reason": reason}
+    if extra_metadata:
+        metadata.update(extra_metadata)
+    record_audit_event(
+        db,
+        actor_user_id=actor_user_id,
+        firm_id=firm_id,
+        matter_id=matter_id,
+        action=action,
+        target_type=target_type,
+        target_id=target_id,
+        outcome="denied",
+        metadata=metadata,
+    )
+    db.commit()
+
+
 # --- Branch Endpoints ---
 
 
@@ -912,7 +942,41 @@ def create_review_request(
         },
     )
     new_sync_seq = bump_sync_seq(db, editable_doc.id)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        if idem_key:
+            existing = db.scalar(
+                select(ReviewRequest).where(
+                    ReviewRequest.editable_document_id == editable_doc.id,
+                    ReviewRequest.idempotency_key == idem_key,
+                )
+            )
+            if existing is not None:
+                if (
+                    existing.source_branch_id != payload.source_branch_id
+                    or existing.target_branch_id != target_branch.id
+                    or existing.summary != payload.summary.strip()[:255]
+                ):
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={
+                            "code": "idempotency_key_mismatch",
+                            "message": "Idempotency key was already used for a different review request.",
+                        },
+                    ) from None
+                branches = db.scalars(
+                    select(DocumentBranch).where(DocumentBranch.editable_document_id == editable_doc.id)
+                ).all()
+                bmap = {b.id: b for b in branches}
+                rev_nums = _rev_number_map(db, {existing.source_revision_id, existing.target_revision_id})
+                user_names = _user_name_map(db, {existing.requested_by, existing.decided_by})
+                response.status_code = status.HTTP_200_OK
+                return _to_review_item(
+                    db, existing, branch_map=bmap, rev_numbers=rev_nums, user_names=user_names
+                )
+        raise
     db.refresh(review)
     publish_document_event(
         db,
@@ -990,12 +1054,12 @@ def get_review_detail(
                 ),
                 key_id=c.body_key_id,
             )
-        except (StorageError, StorageIntegrityError) as exc:
-            logger.error("Failed to decrypt review comment %s.", c.id)
+        except (StorageError, StorageIntegrityError, ValueError) as exc:
+            logger.error("Failed to decrypt review comment %s (%s).", c.id, type(exc).__name__)
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Review comment integrity check failed.",
-            ) from exc
+            ) from None
         comment_items.append(
             ReviewCommentItem(
                 id=c.id,
@@ -1022,12 +1086,12 @@ def get_review_detail(
                     ),
                     key_id=a.note_key_id,
                 )
-            except (StorageError, StorageIntegrityError) as exc:
-                logger.error("Failed to decrypt approval note %s.", a.id)
+            except (StorageError, StorageIntegrityError, ValueError) as exc:
+                logger.error("Failed to decrypt approval note %s (%s).", a.id, type(exc).__name__)
                 raise HTTPException(
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                     detail="Review approval integrity check failed.",
-                ) from exc
+                ) from None
         approval_items.append(
             ReviewApprovalItem(
                 id=a.id,
@@ -1104,11 +1168,30 @@ def submit_review_request(
         )
 
     now = _utcnow()
-    review.source_revision_id = src_branch.head_revision_id
-    review.target_revision_id = tgt_branch.head_revision_id
-    review.status = "submitted_for_review"
-    review.submitted_at = now
-    review.updated_at = now
+    cas_submit = db.execute(
+        update(ReviewRequest)
+        .where(
+            ReviewRequest.id == review.id,
+            ReviewRequest.status.in_(("draft", "changes_requested")),
+        )
+        .values(
+            source_revision_id=src_branch.head_revision_id,
+            target_revision_id=tgt_branch.head_revision_id,
+            status="submitted_for_review",
+            submitted_at=now,
+            updated_at=now,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if cas_submit.rowcount != 1:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "invalid_review_transition",
+                "message": "Review status changed concurrently and can no longer be submitted.",
+            },
+        )
 
     record_audit_event(
         db,
@@ -1120,8 +1203,8 @@ def submit_review_request(
         target_id=review.id,
         outcome="succeeded",
         metadata={
-            "source_revision_id": review.source_revision_id,
-            "target_revision_id": review.target_revision_id,
+            "source_revision_id": src_branch.head_revision_id,
+            "target_revision_id": tgt_branch.head_revision_id,
         },
     )
     new_sync_seq = bump_sync_seq(db, editable_doc.id)
@@ -1279,18 +1362,29 @@ def decide_review(
                 )
             note: str | None = None
             if existing.note_ciphertext_b64 and existing.note_nonce_b64:
-                note = storage.decrypt_scoped_text(
-                    existing.note_ciphertext_b64,
-                    nonce_b64=existing.note_nonce_b64,
-                    aad=review_approval_note_aad(
+                try:
+                    note = storage.decrypt_scoped_text(
+                        existing.note_ciphertext_b64,
+                        nonce_b64=existing.note_nonce_b64,
+                        aad=review_approval_note_aad(
+                            existing.id,
+                            review.id,
+                            editable_doc.id,
+                            editable_doc.matter_id,
+                            editable_doc.firm_id,
+                        ),
+                        key_id=existing.note_key_id,
+                    )
+                except (StorageError, StorageIntegrityError, ValueError) as exc:
+                    logger.error(
+                        "Failed to decrypt approval note %s (%s).",
                         existing.id,
-                        review.id,
-                        editable_doc.id,
-                        editable_doc.matter_id,
-                        editable_doc.firm_id,
-                    ),
-                    key_id=existing.note_key_id,
-                )
+                        type(exc).__name__,
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                        detail="Review approval integrity check failed.",
+                    ) from None
             src_branch = db.get(DocumentBranch, review.source_branch_id)
             rev_nums = _rev_number_map(db, {existing.source_revision_id, existing.target_revision_id})
             user_names = _user_name_map(db, {existing.reviewer_id})
@@ -1387,6 +1481,20 @@ def decide_review(
                 },
             )
         if lca.status == "ambiguous":
+            _record_denied_workflow_event(
+                db,
+                actor_user_id=user.id,
+                firm_id=editable_doc.firm_id,
+                matter_id=editable_doc.matter_id,
+                action="review.decision_rejected",
+                target_type="review_request",
+                target_id=review.id,
+                reason="ambiguous_ancestor",
+                extra_metadata={
+                    "source_revision_id": review.source_revision_id,
+                    "target_revision_id": review.target_revision_id,
+                },
+            )
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail={
@@ -1416,6 +1524,20 @@ def decide_review(
                 payload.expected_resolved_content_sha256
                 and payload.expected_resolved_content_sha256 != clean_sha
             ):
+                _record_denied_workflow_event(
+                    db,
+                    actor_user_id=user.id,
+                    firm_id=editable_doc.firm_id,
+                    matter_id=editable_doc.matter_id,
+                    action="review.decision_rejected",
+                    target_type="review_request",
+                    target_id=review.id,
+                    reason="approval_content_mismatch",
+                    extra_metadata={
+                        "source_revision_id": review.source_revision_id,
+                        "target_revision_id": review.target_revision_id,
+                    },
+                )
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail={
@@ -1426,6 +1548,20 @@ def decide_review(
             bound_resolved_sha = clean_sha
         else:
             if not payload.expected_resolved_content_sha256:
+                _record_denied_workflow_event(
+                    db,
+                    actor_user_id=user.id,
+                    firm_id=editable_doc.firm_id,
+                    matter_id=editable_doc.matter_id,
+                    action="review.decision_rejected",
+                    target_type="review_request",
+                    target_id=review.id,
+                    reason="resolved_content_hash_required",
+                    extra_metadata={
+                        "source_revision_id": review.source_revision_id,
+                        "target_revision_id": review.target_revision_id,
+                    },
+                )
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail={
@@ -1517,7 +1653,79 @@ def decide_review(
         },
     )
     new_sync_seq = bump_sync_seq(db, editable_doc.id)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        if idem_key:
+            existing = db.scalar(
+                select(ReviewApproval).where(
+                    ReviewApproval.review_request_id == review.id,
+                    ReviewApproval.idempotency_key == idem_key,
+                )
+            )
+            if existing is not None:
+                if (
+                    existing.decision != payload.decision
+                    or existing.source_revision_id != payload.expected_source_revision_id
+                    or existing.target_revision_id != payload.expected_target_revision_id
+                    or (
+                        payload.expected_resolved_content_sha256 is not None
+                        and existing.resolved_content_sha256 != payload.expected_resolved_content_sha256
+                    )
+                ):
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={
+                            "code": "idempotency_key_mismatch",
+                            "message": "Idempotency key already used for a different decision.",
+                        },
+                    ) from None
+                replay_note: str | None = None
+                if existing.note_ciphertext_b64 and existing.note_nonce_b64:
+                    try:
+                        replay_note = storage.decrypt_scoped_text(
+                            existing.note_ciphertext_b64,
+                            nonce_b64=existing.note_nonce_b64,
+                            aad=review_approval_note_aad(
+                                existing.id,
+                                review.id,
+                                editable_doc.id,
+                                editable_doc.matter_id,
+                                editable_doc.firm_id,
+                            ),
+                            key_id=existing.note_key_id,
+                        )
+                    except (StorageError, StorageIntegrityError, ValueError) as exc:
+                        logger.error(
+                            "Failed to decrypt approval note %s (%s).",
+                            existing.id,
+                            type(exc).__name__,
+                        )
+                        raise HTTPException(
+                            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                            detail="Review approval integrity check failed.",
+                        ) from None
+                src_branch = db.get(DocumentBranch, review.source_branch_id)
+                rev_nums = _rev_number_map(db, {existing.source_revision_id, existing.target_revision_id})
+                user_names = _user_name_map(db, {existing.reviewer_id})
+                response.status_code = status.HTTP_200_OK
+                return ReviewApprovalItem(
+                    id=existing.id,
+                    review_request_id=existing.review_request_id,
+                    source_revision_id=existing.source_revision_id,
+                    source_revision_number=rev_nums.get(existing.source_revision_id),
+                    target_revision_id=existing.target_revision_id,
+                    target_revision_number=rev_nums.get(existing.target_revision_id),
+                    resolved_content_sha256=existing.resolved_content_sha256,
+                    decision=existing.decision,  # type: ignore[arg-type]
+                    reviewer_id=existing.reviewer_id,
+                    reviewer_name=user_names.get(existing.reviewer_id) if existing.reviewer_id else None,
+                    note=replay_note,
+                    is_stale=bool(src_branch and src_branch.head_revision_id != existing.source_revision_id),
+                    created_at=existing.created_at,
+                )
+        raise
     db.refresh(approval)
     publish_document_event(
         db,
@@ -1858,6 +2066,21 @@ def execute_merge(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Resource not found.")
 
     if src_branch.status != "active":
+        _record_denied_workflow_event(
+            db,
+            actor_user_id=user.id,
+            firm_id=editable_doc.firm_id,
+            matter_id=editable_doc.matter_id,
+            action="merge.rejected",
+            target_type="editable_document",
+            target_id=editable_doc.id,
+            reason="branch_not_active",
+            extra_metadata={
+                "editable_document_id": editable_doc.id,
+                "source_branch_id": src_branch.id,
+                "target_branch_id": tgt_branch.id,
+            },
+        )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={
@@ -1867,6 +2090,21 @@ def execute_merge(
         )
     # C2 fix: reject inactive target branch on merge execution.
     if tgt_branch.status != "active":
+        _record_denied_workflow_event(
+            db,
+            actor_user_id=user.id,
+            firm_id=editable_doc.firm_id,
+            matter_id=editable_doc.matter_id,
+            action="merge.rejected",
+            target_type="editable_document",
+            target_id=editable_doc.id,
+            reason="branch_not_active",
+            extra_metadata={
+                "editable_document_id": editable_doc.id,
+                "source_branch_id": src_branch.id,
+                "target_branch_id": tgt_branch.id,
+            },
+        )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={
@@ -1882,8 +2120,42 @@ def execute_merge(
     if (
         review.source_branch_id != src_branch.id
         or review.target_branch_id != tgt_branch.id
-        or review.status != "approved"
     ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "approval_required",
+                "message": "A partner-approved review for this source and target branch is required before merging.",
+            },
+        )
+    if (
+        review.status == "superseded"
+        and tgt_branch.head_revision_id != payload.expected_target_revision_id
+    ):
+        _record_denied_workflow_event(
+            db,
+            actor_user_id=user.id,
+            firm_id=editable_doc.firm_id,
+            matter_id=editable_doc.matter_id,
+            action="merge.rejected",
+            target_type="review_request",
+            target_id=review.id,
+            reason="target_changed",
+            extra_metadata={
+                "editable_document_id": editable_doc.id,
+                "source_branch_id": src_branch.id,
+                "target_branch_id": tgt_branch.id,
+                "target_revision_id": tgt_branch.head_revision_id,
+            },
+        )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "target_changed",
+                "message": "Target branch has changed since the merge was prepared. Refresh preview and re-approve.",
+            },
+        )
+    if review.status != "approved":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={
@@ -1897,6 +2169,23 @@ def execute_merge(
         src_branch.head_revision_id != review.source_revision_id
         or src_branch.head_revision_id != payload.expected_source_revision_id
     ):
+        _record_denied_workflow_event(
+            db,
+            actor_user_id=user.id,
+            firm_id=editable_doc.firm_id,
+            matter_id=editable_doc.matter_id,
+            action="merge.rejected",
+            target_type="review_request",
+            target_id=review.id,
+            reason="stale_approval",
+            extra_metadata={
+                "editable_document_id": editable_doc.id,
+                "source_branch_id": src_branch.id,
+                "target_branch_id": tgt_branch.id,
+                "source_revision_id": review.source_revision_id,
+                "target_revision_id": review.target_revision_id,
+            },
+        )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={
@@ -1907,6 +2196,22 @@ def execute_merge(
 
     # 4. Verify target branch has not changed since merge was prepared/approved.
     if tgt_branch.head_revision_id != payload.expected_target_revision_id:
+        _record_denied_workflow_event(
+            db,
+            actor_user_id=user.id,
+            firm_id=editable_doc.firm_id,
+            matter_id=editable_doc.matter_id,
+            action="merge.rejected",
+            target_type="review_request",
+            target_id=review.id,
+            reason="target_changed",
+            extra_metadata={
+                "editable_document_id": editable_doc.id,
+                "source_branch_id": src_branch.id,
+                "target_branch_id": tgt_branch.id,
+                "target_revision_id": tgt_branch.head_revision_id,
+            },
+        )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={
@@ -1915,6 +2220,23 @@ def execute_merge(
             },
         )
     if review.target_revision_id != tgt_branch.head_revision_id:
+        _record_denied_workflow_event(
+            db,
+            actor_user_id=user.id,
+            firm_id=editable_doc.firm_id,
+            matter_id=editable_doc.matter_id,
+            action="merge.rejected",
+            target_type="review_request",
+            target_id=review.id,
+            reason="stale_approval",
+            extra_metadata={
+                "editable_document_id": editable_doc.id,
+                "source_branch_id": src_branch.id,
+                "target_branch_id": tgt_branch.id,
+                "source_revision_id": review.source_revision_id,
+                "target_revision_id": review.target_revision_id,
+            },
+        )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={
@@ -1955,6 +2277,21 @@ def execute_merge(
         all_revs, src_branch.head_revision_id, tgt_branch.head_revision_id
     )
     if lca.status == "missing" or lca.ancestor_id is None:
+        _record_denied_workflow_event(
+            db,
+            actor_user_id=user.id,
+            firm_id=editable_doc.firm_id,
+            matter_id=editable_doc.matter_id,
+            action="merge.rejected",
+            target_type="review_request",
+            target_id=review.id,
+            reason="missing_ancestor",
+            extra_metadata={
+                "editable_document_id": editable_doc.id,
+                "source_branch_id": src_branch.id,
+                "target_branch_id": tgt_branch.id,
+            },
+        )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={
@@ -1963,6 +2300,21 @@ def execute_merge(
             },
         )
     if lca.status == "ambiguous":
+        _record_denied_workflow_event(
+            db,
+            actor_user_id=user.id,
+            firm_id=editable_doc.firm_id,
+            matter_id=editable_doc.matter_id,
+            action="merge.rejected",
+            target_type="review_request",
+            target_id=review.id,
+            reason="ambiguous_ancestor",
+            extra_metadata={
+                "editable_document_id": editable_doc.id,
+                "source_branch_id": src_branch.id,
+                "target_branch_id": tgt_branch.id,
+            },
+        )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={
@@ -1971,6 +2323,21 @@ def execute_merge(
             },
         )
     if lca.ancestor_id != payload.expected_common_ancestor_revision_id:
+        _record_denied_workflow_event(
+            db,
+            actor_user_id=user.id,
+            firm_id=editable_doc.firm_id,
+            matter_id=editable_doc.matter_id,
+            action="merge.rejected",
+            target_type="review_request",
+            target_id=review.id,
+            reason="ancestor_mismatch",
+            extra_metadata={
+                "editable_document_id": editable_doc.id,
+                "source_branch_id": src_branch.id,
+                "target_branch_id": tgt_branch.id,
+            },
+        )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={
@@ -2009,6 +2376,21 @@ def execute_merge(
     else:
         # H3 fix: reject spurious/fabricated resolutions on a clean merge.
         if payload.resolutions:
+            _record_denied_workflow_event(
+                db,
+                actor_user_id=user.id,
+                firm_id=editable_doc.firm_id,
+                matter_id=editable_doc.matter_id,
+                action="merge.rejected",
+                target_type="review_request",
+                target_id=review.id,
+                reason="unexpected_resolutions",
+                extra_metadata={
+                    "editable_document_id": editable_doc.id,
+                    "source_branch_id": src_branch.id,
+                    "target_branch_id": tgt_branch.id,
+                },
+            )
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail={
@@ -2023,6 +2405,23 @@ def execute_merge(
     final_canonical = canonical_content_json(final_content)
     final_sha256 = compute_content_sha256(final_canonical)
     if approval.resolved_content_sha256 != final_sha256:
+        _record_denied_workflow_event(
+            db,
+            actor_user_id=user.id,
+            firm_id=editable_doc.firm_id,
+            matter_id=editable_doc.matter_id,
+            action="merge.rejected",
+            target_type="review_request",
+            target_id=review.id,
+            reason="approval_content_mismatch",
+            extra_metadata={
+                "editable_document_id": editable_doc.id,
+                "source_branch_id": src_branch.id,
+                "target_branch_id": tgt_branch.id,
+                "source_revision_id": review.source_revision_id,
+                "target_revision_id": review.target_revision_id,
+            },
+        )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={
@@ -2205,6 +2604,9 @@ def execute_merge(
                     "message": "Review request status changed concurrently. Merge aborted.",
                 },
             )
+
+        # Supersede any approved reviews whose source or target branch is the branch we just advanced.
+        supersede_approved_reviews_for_branch(db, tgt_branch.id, merged_rev.id)
 
         db.add(merge_record)
         record_audit_event(

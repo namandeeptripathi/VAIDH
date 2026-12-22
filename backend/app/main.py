@@ -210,7 +210,28 @@ def create_app() -> FastAPI:
         )
 
     @app.exception_handler(Exception)
-    async def unhandled_exception_handler(request, _exc: Exception) -> JSONResponse:
+    async def unhandled_exception_handler(request, exc: Exception) -> JSONResponse:
+        route_obj = request.scope.get("route")
+        route_template = getattr(route_obj, "path", None) or "unmatched"
+        req_id = request_id_var.get() or sanitize_request_id(request.headers.get("x-request-id"))
+        method = getattr(request, "method", "UNKNOWN")
+        exc_type = type(exc).__name__
+        _req_logger.error(
+            "unhandled_exception method=%s route=%s request_id=%s exception_type=%s",
+            method,
+            route_template,
+            req_id,
+            exc_type,
+            extra={
+                "method": method,
+                "route": route_template,
+                "status_code": 500,
+                "extra_meta": {
+                    "request_id": req_id,
+                    "exception_type": exc_type,
+                },
+            },
+        )
         return JSONResponse(
             status_code=500,
             content={

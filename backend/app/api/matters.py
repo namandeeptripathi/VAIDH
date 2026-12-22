@@ -365,10 +365,48 @@ def accept_invitation(
             detail="Invitation cannot grant access across firms.",
         )
 
+    # Serialize concurrent membership changes on this matter (row lock on PostgreSQL),
+    # matching remove_matter_member() to prevent role-overwrite / last-partner races.
+    db.execute(
+        select(Matter.id).where(Matter.id == invitation.matter_id).with_for_update()
+    ).first()
+
+    existing = db.scalar(
+        select(MatterMembership).where(
+            MatterMembership.matter_id == invitation.matter_id,
+            MatterMembership.user_id == user.id,
+        )
+    )
+    if existing and existing.status == "active":
+        record_audit_event(
+            db,
+            actor_user_id=user.id,
+            firm_id=invitation.firm_id,
+            matter_id=invitation.matter_id,
+            action="invitation.accept",
+            target_type="invitation",
+            target_id=invitation.id,
+            outcome="denied",
+            metadata={"reason": "already_active_member"},
+        )
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "already_matter_member",
+                "message": "User is already an active member of this matter.",
+            },
+        )
+
     claim_result = db.execute(
         update(Invitation)
-        .where(Invitation.id == invitation.id, Invitation.used_at.is_(None))
+        .where(
+            Invitation.id == invitation.id,
+            Invitation.used_at.is_(None),
+            Invitation.expires_at > now,
+        )
         .values(used_at=now, used_by=user.id)
+        .execution_options(synchronize_session=False)
     )
     if claim_result.rowcount != 1:
         db.rollback()
@@ -377,12 +415,6 @@ def accept_invitation(
             detail="Invitation has already been used.",
         )
 
-    existing = db.scalar(
-        select(MatterMembership).where(
-            MatterMembership.matter_id == invitation.matter_id,
-            MatterMembership.user_id == user.id,
-        )
-    )
     if existing:
         existing.role = invitation.role
         existing.status = "active"

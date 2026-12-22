@@ -56,6 +56,21 @@ test("password reset confirm validates token length, password length, and confir
     confirmPassword: "different-password-456",
   });
   assert.equal(mismatch.ok, false);
+
+  for (const weak of [
+    "            ",
+    "123456789012",
+    "abcdefghijkl",
+    "maya@mehtarao.example",
+  ]) {
+    const res = validatePasswordResetConfirm({
+      token: validToken,
+      newPassword: weak,
+      confirmPassword: weak,
+      email: "maya@mehtarao.example",
+    });
+    assert.equal(res.ok, false, `Expected weak reset password to fail: ${JSON.stringify(weak)}`);
+  }
 });
 
 test("invitation create validates email, role, and optional expires_in_hours bounds", () => {

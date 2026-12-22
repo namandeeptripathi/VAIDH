@@ -51,6 +51,7 @@ from app.models.ai import (
 from app.models.branching import DocumentBranch
 from app.models.document import Document
 from app.models.editor import DocumentRevision, EditableDocument
+from app.observability.metrics import get_metrics
 from app.realtime.schemas import ServerEventEnvelope
 from app.realtime.sync import bump_sync_seq, publish_document_event
 from app.schemas.ai import (
@@ -66,7 +67,11 @@ from app.services.editor import (
     decrypt_revision_content,
     encrypt_revision_content,
 )
-from app.services.storage import EncryptedFileStorage
+from app.services.storage import (
+    EncryptedFileStorage,
+    StorageError,
+    StorageIntegrityError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -108,21 +113,59 @@ def _json_loads_safe(raw: str, default: Any) -> Any:
 # ---------------------------------------------------------------------------
 
 
+def _decrypt_ai_text_safe(
+    storage: EncryptedFileStorage,
+    ciphertext_b64: str,
+    *,
+    nonce_b64: str,
+    aad: str,
+    key_id: str | None,
+    record_type: str,
+    record_id: str,
+) -> str:
+    """Decrypt an AI record field without leaking ciphertext, plaintext, keys, or details."""
+    try:
+        return storage.decrypt_scoped_text(
+            ciphertext_b64,
+            nonce_b64=nonce_b64,
+            aad=aad,
+            key_id=key_id,
+        )
+    except (StorageError, StorageIntegrityError) as exc:
+        get_metrics().inc_storage_failure()
+        logger.error(
+            "Failed to decrypt AI %s %s (%s).",
+            record_type,
+            record_id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="AI record integrity check failed.",
+        ) from None
+
+
 def serialize_case_instruction(
     storage: EncryptedFileStorage,
     row: AICaseInstruction,
 ) -> AICaseInstructionItem:
-    title = storage.decrypt_scoped_text(
+    title = _decrypt_ai_text_safe(
+        storage,
         row.title_ciphertext_b64,
         nonce_b64=row.title_nonce_b64,
         aad=ai_instruction_title_aad(row.id, row.matter_id, row.firm_id),
         key_id=row.key_id,
+        record_type="instruction_title",
+        record_id=row.id,
     )
-    body = storage.decrypt_scoped_text(
+    body = _decrypt_ai_text_safe(
+        storage,
         row.body_ciphertext_b64,
         nonce_b64=row.body_nonce_b64,
         aad=ai_instruction_body_aad(row.id, row.matter_id, row.firm_id),
         key_id=row.key_id,
+        record_type="instruction_body",
+        record_id=row.id,
     )
     return AICaseInstructionItem(
         id=row.id,
@@ -216,17 +259,23 @@ def update_case_instruction(
     title: str | None,
     body: str | None,
 ) -> AICaseInstruction:
-    current_title = storage.decrypt_scoped_text(
+    current_title = _decrypt_ai_text_safe(
+        storage,
         row.title_ciphertext_b64,
         nonce_b64=row.title_nonce_b64,
         aad=ai_instruction_title_aad(row.id, row.matter_id, row.firm_id),
         key_id=row.key_id,
+        record_type="instruction_title",
+        record_id=row.id,
     )
-    current_body = storage.decrypt_scoped_text(
+    current_body = _decrypt_ai_text_safe(
+        storage,
         row.body_ciphertext_b64,
         nonce_b64=row.body_nonce_b64,
         aad=ai_instruction_body_aad(row.id, row.matter_id, row.firm_id),
         key_id=row.key_id,
+        record_type="instruction_body",
+        record_id=row.id,
     )
     new_title = title.strip() if title is not None else current_title
     new_body = body.strip() if body is not None else current_body
@@ -359,7 +408,8 @@ def serialize_suggestion(
     sug: AISuggestion,
 ) -> AISuggestionItem:
     is_stale_live, ctx_changed_live, stale_reason = evaluate_request_freshness(db, storage, req)
-    payload_raw = storage.decrypt_scoped_text(
+    payload_raw = _decrypt_ai_text_safe(
+        storage,
         sug.result_ciphertext_b64,
         nonce_b64=sug.result_nonce_b64,
         aad=ai_suggestion_result_aad(
@@ -370,6 +420,8 @@ def serialize_suggestion(
             sug.firm_id,
         ),
         key_id=sug.result_key_id,
+        record_type="suggestion_result",
+        record_id=sug.id,
     )
     envelope = _json_loads_safe(payload_raw, {})
     return AISuggestionItem(
@@ -478,13 +530,16 @@ def _build_context_for_stored_request(
 
     user_instruction: str | None = None
     if req.instruction_ciphertext_b64 and req.instruction_nonce_b64:
-        user_instruction = storage.decrypt_scoped_text(
+        user_instruction = _decrypt_ai_text_safe(
+            storage,
             req.instruction_ciphertext_b64,
             nonce_b64=req.instruction_nonce_b64,
             aad=ai_request_instruction_aad(
                 req.id, req.editable_document_id, req.matter_id, req.firm_id
             ),
             key_id=req.instruction_key_id,
+            record_type="request_instruction",
+            record_id=req.id,
         )
 
     ins_snapshot = _json_loads_safe(req.instruction_snapshot_json, [])
@@ -811,14 +866,18 @@ def deliver_ai_reply(
         db.commit()
         return None, False, "provider_failed"
 
+    req_id = req.id
+    req_firm_id = req.firm_id
+    req_matter_id = req.matter_id
+    att_id = attempt.id
     attempt.status = "running"
     attempt.started_at = attempt.started_at or now
     req.status = "running"
     req.updated_at = now
     db.flush()
 
-    ctx = _build_context_for_stored_request(db, storage, req, role=authorized_role)
     try:
+        ctx = _build_context_for_stored_request(db, storage, req, role=authorized_role)
         output = _PROVIDER.execute(
             req.action,
             ctx,
@@ -837,16 +896,87 @@ def deliver_ai_reply(
         record_audit_event(
             db,
             actor_user_id=actor_user_id,
-            firm_id=req.firm_id,
-            matter_id=req.matter_id,
+            firm_id=req_firm_id,
+            matter_id=req_matter_id,
             action="ai.reply.guardrail_rejected",
             target_type="ai_request",
-            target_id=req.id,
+            target_id=req_id,
             outcome="failed",
-            metadata={"attempt_id": attempt.id, "error_code": exc.code},
+            metadata={"attempt_id": att_id, "error_code": exc.code},
         )
         db.commit()
         return None, False, exc.code
+    except Exception as exc:
+        if isinstance(exc, (StorageError, StorageIntegrityError)):
+            get_metrics().inc_storage_failure()
+        logger.error(
+            "Unexpected AI execution failure for request %s attempt %s (%s).",
+            req_id,
+            att_id,
+            type(exc).__name__,
+        )
+        db.rollback()
+        fail_now = utcnow()
+        safe_msg = "AI execution failed safely. Current draft was not modified."
+
+        # Atomic guarded updates prevent overwriting terminal, already-delivered,
+        # or newer-attempt state if another worker changed the row concurrently.
+        attempt_update = db.execute(
+            update(AIAttempt)
+            .where(
+                AIAttempt.id == att_id,
+                AIAttempt.status.in_(("queued", "running")),
+            )
+            .values(
+                status="failed",
+                error_code="execution_error",
+                error_message=safe_msg[:255],
+                completed_at=fail_now,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        req_update = db.execute(
+            update(AIRequest)
+            .where(
+                AIRequest.id == req_id,
+                AIRequest.active_attempt_id == att_id,
+                AIRequest.status.in_(tuple(DELIVER_ALLOWED_REQUEST_STATES)),
+            )
+            .values(
+                status="failed",
+                error_code="execution_error",
+                error_message=safe_msg[:255],
+                updated_at=fail_now,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if attempt_update.rowcount == 1 or req_update.rowcount == 1:
+            record_audit_event(
+                db,
+                actor_user_id=actor_user_id,
+                firm_id=req_firm_id,
+                matter_id=req_matter_id,
+                action="ai.reply.failed",
+                target_type="ai_request",
+                target_id=req_id,
+                outcome="failed",
+                metadata={
+                    "attempt_id": att_id,
+                    "error_code": "execution_error",
+                    "request_transitioned": req_update.rowcount == 1,
+                },
+            )
+            db.commit()
+            if req_update.rowcount == 1:
+                return None, False, "execution_error"
+
+        db.rollback()
+        live_req = db.get(AIRequest, req_id)
+        if live_req is not None and live_req.active_attempt_id != att_id:
+            return None, False, "superseded_attempt"
+        if live_req is not None and live_req.status not in DELIVER_ALLOWED_REQUEST_STATES:
+            return None, False, f"request_{live_req.status}"
+        return None, False, "execution_error"
 
     is_stale_live, ctx_changed_live, _ = evaluate_request_freshness(db, storage, req)
     sug_id = f"aisug_{uuid.uuid4().hex[:16]}"
@@ -932,7 +1062,26 @@ def deliver_ai_reply(
             "result_sha256": suggestion.result_sha256,
         },
     )
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        existing = db.scalar(
+            select(AISuggestion).where(
+                AISuggestion.ai_request_id == req_id,
+                AISuggestion.attempt_id == att_id,
+                AISuggestion.delivery_idempotency_key == delivery_key,
+            )
+        )
+        if existing is not None:
+            return existing, True, "duplicate_replayed"
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "ai_request_conflict",
+                "message": "Concurrent AI delivery conflict; please retry.",
+            },
+        ) from None
     db.refresh(suggestion)
     return suggestion, False, "delivered_stale" if is_stale_live else "delivered"
 
@@ -1150,14 +1299,29 @@ def accept_ai_suggestion(
     if not editable_doc or not branch or not base_rev:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Resource not found.")
 
-    base_content = decrypt_revision_content(storage, base_rev)
-    payload_raw = storage.decrypt_scoped_text(
+    try:
+        base_content = decrypt_revision_content(storage, base_rev)
+    except (StorageError, StorageIntegrityError, ValueError) as exc:
+        get_metrics().inc_storage_failure()
+        logger.error(
+            "Failed to decrypt AI base revision %s (%s).",
+            base_rev.id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="AI record integrity check failed.",
+        ) from None
+    payload_raw = _decrypt_ai_text_safe(
+        storage,
         sug.result_ciphertext_b64,
         nonce_b64=sug.result_nonce_b64,
         aad=ai_suggestion_result_aad(
             sug.id, sug.ai_request_id, sug.editable_document_id, sug.matter_id, sug.firm_id
         ),
         key_id=sug.result_key_id,
+        record_type="suggestion_result",
+        record_id=sug.id,
     )
     envelope = _json_loads_safe(payload_raw, {})
     changes = envelope.get("result", {}).get("proposed_changes", [])
@@ -1393,7 +1557,19 @@ def undo_ai_suggestion(
             detail="Cannot undo automatically because newer revisions exist on the branch.",
         )
 
-    base_content = decrypt_revision_content(storage, base_rev)
+    try:
+        base_content = decrypt_revision_content(storage, base_rev)
+    except (StorageError, StorageIntegrityError, ValueError) as exc:
+        get_metrics().inc_storage_failure()
+        logger.error(
+            "Failed to decrypt AI undo base revision %s (%s).",
+            base_rev.id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="AI record integrity check failed.",
+        ) from None
     max_num = db.scalar(
         select(func.max(DocumentRevision.revision_number)).where(
             DocumentRevision.editable_document_id == editable_doc.id
