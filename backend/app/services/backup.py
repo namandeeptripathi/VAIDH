@@ -35,6 +35,7 @@ from typing import Any, Iterator
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 
+from app.db import normalize_database_url
 from app.observability.metrics import get_metrics
 from app.services.storage import (
     EncryptedFileStorage,
@@ -124,7 +125,7 @@ def _pg_env_and_args(database_url: str) -> tuple[dict[str, str], list[str]]:
 
 
 def _query_pg_metadata(database_url: str) -> tuple[str, str]:
-    engine = create_engine(database_url, future=True)
+    engine = create_engine(normalize_database_url(database_url), future=True)
     try:
         with engine.connect() as conn:
             db_version = str(conn.execute(text("SHOW server_version;")).scalar() or "unknown")
@@ -446,7 +447,8 @@ def verify_restored_documents(
     expected_alembic_revision: str | None = None,
 ) -> dict[str, Any]:
     """Verify DB alembic revision, blob existence, key-ring decryption, and SHA-256 checksums."""
-    engine = create_engine(database_url, future=True)
+    normalized_url = normalize_database_url(database_url)
+    engine = create_engine(normalized_url, future=True)
     try:
         with engine.connect() as conn:
             alembic_rev = str(
@@ -472,7 +474,7 @@ def verify_restored_documents(
     if storage.backend == "database":
         from sqlalchemy.orm import Session as _Session
 
-        engine = create_engine(database_url, future=True)
+        engine = create_engine(normalized_url, future=True)
         try:
             with _Session(engine) as verify_db:
                 for doc_id, matter_id, firm_id, storage_key, nonce_b64, key_id, expected_sha in rows:
@@ -628,14 +630,21 @@ def run_coordinated_backup(
     keep_count: int = 7,
     alert_webhook_url: str | None = None,
     lock_timeout_seconds: float = 30.0,
+    storage_backend: str | None = None,
 ) -> dict[str, Any]:
     """Run an atomic, coordinated DB + encrypted blob backup set with manifest, status, metrics, and pruning.
 
-    Lock order:
-      1. `backup_lock(backup_dir)` — non-blocking exclusive job lock (prevents overlapping backups).
-      2. `blob_mutation_lock(storage_root, exclusive=True)` — waits for in-flight uploads/rotations
-         and blocks new blob mutations across the entire DB dump + blob archive window.
+    - In ``filesystem`` mode: acquires `backup_lock` then `blob_mutation_lock`, dumps PostgreSQL,
+      and archives encrypted `.enc` blobs from `storage_root`.
+    - In ``database`` mode: acquires `backup_lock` and dumps PostgreSQL only (encrypted blobs in
+      `document_blobs` are included in the PostgreSQL dump; `storage_root` is not required).
     """
+    from app.config import get_settings
+
+    chosen_backend = (storage_backend or get_settings().storage_backend or "filesystem").strip().lower()
+    if chosen_backend not in {"filesystem", "database"}:
+        raise BackupError(f"Unsupported storage backend: '{chosen_backend}'.")
+
     backup_dir.mkdir(parents=True, exist_ok=True)
     status_file = backup_dir / "backup_status.json"
     metrics = get_metrics()
@@ -644,13 +653,17 @@ def run_coordinated_backup(
 
     with backup_lock(backup_dir):
         try:
-            with blob_mutation_lock(
-                storage_root,
-                exclusive=True,
-                timeout_seconds=lock_timeout_seconds,
-            ):
+            if chosen_backend == "database":
                 db_art = backup_postgres(database_url=database_url, dest_dir=backup_dir)
-                blob_art = backup_encrypted_blobs(storage_root=storage_root, dest_dir=backup_dir)
+                blob_art: BackupArtifact | None = None
+            else:
+                with blob_mutation_lock(
+                    storage_root,
+                    exclusive=True,
+                    timeout_seconds=lock_timeout_seconds,
+                ):
+                    db_art = backup_postgres(database_url=database_url, dest_dir=backup_dir)
+                    blob_art = backup_encrypted_blobs(storage_root=storage_root, dest_dir=backup_dir)
 
             db_meta = json.loads(db_art.metadata_path.read_text(encoding="utf-8"))
             duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
@@ -659,14 +672,18 @@ def run_coordinated_backup(
                 "backup_set_id": set_id,
                 "status": "complete",
                 "created_at": _utcnow_iso(),
+                "storage_backend": chosen_backend,
                 "db_filename": db_art.path.name,
                 "db_sha256": db_art.sha256,
                 "db_size_bytes": db_art.size_bytes,
                 "db_version": db_meta.get("db_version", "unknown"),
                 "alembic_revision": db_meta.get("alembic_revision", "unknown"),
-                "blob_filename": blob_art.path.name,
-                "blob_sha256": blob_art.sha256,
-                "blob_size_bytes": blob_art.size_bytes,
+                "blob_storage": (
+                    "included_in_database_dump" if chosen_backend == "database" else "filesystem_archive"
+                ),
+                "blob_filename": blob_art.path.name if blob_art is not None else None,
+                "blob_sha256": blob_art.sha256 if blob_art is not None else None,
+                "blob_size_bytes": blob_art.size_bytes if blob_art is not None else 0,
                 "duration_ms": duration_ms,
             }
             _write_json_atomic(manifest_path, manifest, mode=0o600)
@@ -676,7 +693,7 @@ def run_coordinated_backup(
                 backup_set_id=set_id,
                 duration_ms=duration_ms,
                 db_size_bytes=db_art.size_bytes,
-                blob_size_bytes=blob_art.size_bytes,
+                blob_size_bytes=blob_art.size_bytes if blob_art is not None else 0,
             )
             metrics.record_backup_success(float(status["last_success_epoch"]))
             pruned = prune_backup_sets(backup_dir=backup_dir, keep_count=keep_count)
@@ -724,6 +741,7 @@ def main() -> None:
                 backup_dir=backup_dir.expanduser(),
                 keep_count=keep_count,
                 alert_webhook_url=webhook,
+                storage_backend=settings.storage_backend,
             )
         except BackupLockedError as exc:
             print(str(exc), file=sys.stderr)

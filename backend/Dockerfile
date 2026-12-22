@@ -41,10 +41,11 @@ USER vaidh
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/ready', timeout=3)" || exit 1
+    CMD python -c "import os, urllib.request; port = os.environ.get('PORT', '8000'); urllib.request.urlopen(f'http://127.0.0.1:{port}/api/v1/health/ready', timeout=3)" || exit 1
 
-# Default to loopback-only proxy trust; Compose overrides with the exact static Nginx IP.
+# Default to port 8000 and loopback-only proxy trust; Render injects PORT at runtime.
+ENV PORT="8000"
 ENV FORWARDED_ALLOW_IPS="127.0.0.1"
 
 # Single worker is mandatory while RealtimeHub and SlidingWindowRateLimiter remain in-process.
-CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1 --proxy-headers --forwarded-allow-ips \"${FORWARDED_ALLOW_IPS}\" --timeout-graceful-shutdown 30"]
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port \"${PORT:-8000}\" --workers 1 --proxy-headers --forwarded-allow-ips \"${FORWARDED_ALLOW_IPS}\" --timeout-graceful-shutdown 30"]

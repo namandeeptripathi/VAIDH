@@ -81,6 +81,10 @@ def readiness_check(response: Response, db: Session = Depends(get_db)) -> dict[s
         db.execute(text("SELECT 1"))
         db_ok = True
     except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
         db_ok = False
     get_metrics().set_db_ready(db_ok)
 

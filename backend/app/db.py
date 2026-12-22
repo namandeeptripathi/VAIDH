@@ -21,9 +21,23 @@ def _configure_sqlite_pragmas(dbapi_connection, _connection_record) -> None:
     cursor.close()
 
 
+def normalize_database_url(database_url: str) -> str:
+    """Normalize legacy PostgreSQL URL schemes to the psycopg v3 SQLAlchemy dialect.
+
+    Preserves credentials, percent-encoding, host, port, path, and query parameters verbatim.
+    """
+    raw = (database_url or "").strip()
+    lower = raw.lower()
+    if lower.startswith("postgres://"):
+        return "postgresql+psycopg://" + raw[len("postgres://") :]
+    if lower.startswith("postgresql://"):
+        return "postgresql+psycopg://" + raw[len("postgresql://") :]
+    return raw
+
+
 def create_db_engine(database_url: str | None = None) -> Engine:
     settings = get_settings()
-    url = database_url or settings.database_url
+    url = normalize_database_url(database_url or settings.database_url)
     url_lower = url.strip().lower()
     if settings.env == "production" and url_lower.startswith("sqlite"):
         raise ProductionConfigurationError(

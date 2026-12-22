@@ -6,15 +6,17 @@ from alembic import context
 from sqlalchemy import engine_from_config, pool
 
 from app.config import get_settings
-from app.db import Base
+from app.db import Base, normalize_database_url
 import app.models  # noqa: F401 - register ORM metadata
 
 config = context.config
 settings = get_settings()
-config.set_main_option("sqlalchemy.url", settings.database_url)
+_normalized_db_url = normalize_database_url(settings.database_url)
+# Escape `%` so configparser does not attempt interpolation on URL-encoded passwords.
+config.set_main_option("sqlalchemy.url", _normalized_db_url.replace("%", "%%"))
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 

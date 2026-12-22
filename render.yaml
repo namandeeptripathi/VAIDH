@@ -1,0 +1,42 @@
+# Render Blueprint for VAIDH Backend (Free Tier, single worker).
+# No database resource is provisioned here to avoid creating paid resources.
+# Provide secret values via the Render Dashboard (`sync: false` entries).
+services:
+  - type: web
+    name: vaidh-backend
+    runtime: docker
+    plan: free
+    region: oregon
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/v1/health/ready
+    numInstances: 1
+    envVars:
+      - key: VAIDH_ENV
+        value: production
+      - key: VAIDH_STORAGE_BACKEND
+        value: database
+      - key: VAIDH_SESSION_COOKIE_SECURE
+        value: "true"
+      - key: VAIDH_SESSION_COOKIE_SAMESITE
+        value: none
+      - key: VAIDH_SESSION_COOKIE_NAME
+        value: vaidh_session
+      - key: VAIDH_SESSION_TTL_HOURS
+        value: "24"
+      - key: VAIDH_DEMO_MODE_ENABLED
+        value: "false"
+      - key: VAIDH_FRONTEND_ORIGIN
+        value: https://vaidh-kappa.vercel.app
+      - key: VAIDH_LOG_LEVEL
+        value: INFO
+      - key: VAIDH_DATABASE_URL
+        sync: false
+      - key: VAIDH_STORAGE_KEY_ID
+        sync: false
+      - key: VAIDH_STORAGE_KEY_B64
+        sync: false
+      - key: VAIDH_STORAGE_PREVIOUS_KEYS_JSON
+        sync: false
+      - key: VAIDH_METRICS_TOKEN
+        sync: false

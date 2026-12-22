@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { ApiError, api, getCsrfToken, setCsrfToken } from "../src/lib/api.ts";
+import { ApiError, api, getCsrfToken, resolveApiBaseUrl, setCsrfToken } from "../src/lib/api.ts";
 
 describe("API client HTTP 204, JSON, and error handling (H-1)", () => {
   it("handles 204 No Content without throwing a JSON parse error", async () => {
@@ -134,5 +134,22 @@ describe("API client HTTP 204, JSON, and error handling (H-1)", () => {
       setCsrfToken(null);
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it("D-05 resolveApiBaseUrl enforces NEXT_PUBLIC_API_BASE_URL in production only", () => {
+    assert.equal(resolveApiBaseUrl(undefined, "development"), "http://localhost:8000");
+    assert.equal(resolveApiBaseUrl("   ", "test"), "http://localhost:8000");
+    assert.equal(
+      resolveApiBaseUrl("https://vaidh.onrender.com///", "production"),
+      "https://vaidh.onrender.com",
+    );
+    assert.throws(
+      () => resolveApiBaseUrl(undefined, "production"),
+      /NEXT_PUBLIC_API_BASE_URL must be configured for production builds/,
+    );
+    assert.throws(
+      () => resolveApiBaseUrl("   ", "production"),
+      /NEXT_PUBLIC_API_BASE_URL must be configured for production builds/,
+    );
   });
 });

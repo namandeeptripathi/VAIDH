@@ -13,7 +13,8 @@ Internet (HTTPS :443, HTTP :80 -> 301)
          ├── /api/              -> backend:8000  (FastAPI / Uvicorn, 1 worker)
          ├── /api/v1/ws/        -> backend:8000  (WebSocket upgrade)
          └── internal network   -> postgres:5432 (PostgreSQL 17, no host port)
-                                   volume: vaidh_encrypted_storage (/var/lib/vaidh/storage)
+                                   encrypted blobs in PostgreSQL `document_blobs`
+                                   (optional legacy volume: vaidh_encrypted_storage)
 ```
 
 ### Mandatory Single-Worker Constraint
@@ -30,6 +31,7 @@ Scaling beyond 1 backend worker/replica requires a shared rate-limiting backend 
 Copy [.env.production.example](file:///Users/apple/Desktop/VAIDH/.env.production.example) to a protected location **outside** source control (`chmod 0600`). Never commit real secrets.
 
 - **PostgreSQL:** `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `VAIDH_DATABASE_URL` (`postgresql+psycopg://...`). SQLite is rejected when `VAIDH_ENV=production`.
+- **Encrypted storage backend:** `VAIDH_STORAGE_BACKEND=database` is required in production (encrypted document blobs are stored in PostgreSQL `document_blobs` as `BYTEA`; ephemeral filesystem storage is rejected). `docker-compose.prod.yml` sets `VAIDH_STORAGE_BACKEND: database` explicitly; the `vaidh_encrypted_storage` volume is retained only for optional legacy/migration use.
 - **HTTPS & Cookies:** `VAIDH_FRONTEND_ORIGIN` (`https://...`, no wildcards), `VAIDH_SESSION_COOKIE_SECURE=true`, `VAIDH_SESSION_COOKIE_NAME`, `VAIDH_SESSION_TTL_HOURS > 0`.
 - **Demo accounts:** Do **not** set `VAIDH_DEMO_PASSWORD` in production. Demo seeding, database reset, and demo-account logins are rejected when `VAIDH_ENV=production`.
 - **Encryption key ring (Phase 7E.2):**
@@ -64,7 +66,9 @@ docker compose -f docker-compose.prod.yml --env-file /secure/path/vaidh.prod.env
 ```
 
 - **Health checks:**
-  - Backend: `GET /api/v1/health` (verifies database connectivity; does **not** verify storage mount readability or key loading yet).
+  - Backend liveness: `GET /api/v1/health/live` (confirms the process can serve HTTP without checking external dependencies).
+  - Backend readiness: `GET /api/v1/health/ready` (verifies database connectivity, `document_blobs` storage access in `database` mode, and encryption key loading).
+  - Backend legacy health: `GET /api/v1/health` (verifies database connectivity only).
   - Frontend: `GET /login`.
   - PostgreSQL: `pg_isready`.
 - **Trusted reverse proxy:** `docker-compose.prod.yml` assigns `vaidh_internal` subnet `172.28.0.0/24` and pins `nginx` to static IP `172.28.0.10`. Uvicorn trusts forwarded headers (`X-Forwarded-For`, `X-Forwarded-Proto`) **only** from `FORWARDED_ALLOW_IPS=172.28.0.10` (defaulting to `127.0.0.1` outside Compose; never `*`). Backend port `8000` is never published on the host.
@@ -85,8 +89,8 @@ Provision certificates via your CA / ACME client (e.g., Certbot) into `VAIDH_TLS
 ## 6. Backup, Restore & Rollback
 
 See [SECURITY_AND_ENGINEERING.md](file:///Users/apple/Desktop/VAIDH/docs/SECURITY_AND_ENGINEERING.md) for the coordinated recovery requirements:
-1. Back up **all three** artifacts: PostgreSQL dump/snapshot, `vaidh_encrypted_storage` volume, and off-host separated key ring inventory.
-2. Restore in order: key ring → PostgreSQL (+ verify Alembic head) → encrypted blobs (`0600`) → verify DB-to-blob existence, decryption, and SHA-256 checksums.
+1. **Database mode (production default):** `python -m app.services.backup` runs `pg_dump`, which includes both relational data and encrypted `document_blobs` ciphertext. Store the off-host separated key ring inventory alongside (but separate from) the PostgreSQL dump. (A separate `vaidh_encrypted_storage` archive is only produced in legacy `filesystem` mode.)
+2. **Restore order:** key ring → PostgreSQL dump (including `document_blobs`; verify Alembic head) → verify DB-to-blob existence, decryption, and SHA-256 checksums (e.g., `verify_restored_documents`). Only restore a `vaidh_encrypted_storage` archive (`0600`) when migrating from legacy `filesystem` mode.
 3. **Rollback:** Redeploy the previous container image tag. Only roll back schema changes if the previous migration is confirmed reversible and compatible with live data.
 
 ---
@@ -96,6 +100,38 @@ See [SECURITY_AND_ENGINEERING.md](file:///Users/apple/Desktop/VAIDH/docs/SECURIT
 - **Single-process backend:** In-memory rate limiting and `RealtimeHub`.
 - **Outbound email:** Password-reset foundation exists (`password_reset_tokens`), but no SMTP/email provider is configured.
 - **No external KMS:** Keys are supplied via runtime env/secret injection.
-- **No full observability stack:** Request/correlation IDs, structured JSON logging, metrics, and storage-mount readiness checks remain pending.
+- **No full observability stack:** Structured JSON logging, request IDs, `/api/v1/metrics`, and `/api/v1/health/ready` exist, but external log/metric aggregation and alerting infrastructure are not provisioned in this repository.
 - **Frontend dependency advisories:** `npm audit` reports `postcss` (high, transitive via `next@15.5.31`) and `next` (moderate, direct); fix requires a major upgrade to `next@16.x` (tracked separately, not force-upgraded).
+
+---
+
+## 8. Render Free + Vercel Hobby Checklist
+
+See [render.yaml](file:///Users/apple/Desktop/VAIDH/render.yaml) for the free-tier single-service backend Blueprint (no paid database resource is provisioned).
+
+### Render Backend (`https://vaidh.onrender.com`)
+- `VAIDH_ENV=production`
+- `VAIDH_STORAGE_BACKEND=database` (required; Render Free local disk is ephemeral)
+- `VAIDH_DATABASE_URL`: PostgreSQL URL with TLS (`sslmode=require` where supported by the provider; `postgres://` and `postgresql://` are normalized automatically to `postgresql+psycopg://`)
+- `VAIDH_STORAGE_KEY_ID`: non-default active key identifier
+- `VAIDH_STORAGE_KEY_B64`: base64-encoded 32-byte AES-256-GCM key (never commit)
+- `VAIDH_STORAGE_PREVIOUS_KEYS_JSON`: optional historical key map for key rotation
+- `VAIDH_FRONTEND_ORIGIN=https://vaidh-kappa.vercel.app` (exact HTTPS origin, no trailing slash)
+- `VAIDH_SESSION_COOKIE_SECURE=true`
+- `VAIDH_SESSION_COOKIE_SAMESITE=none` (required for cross-site Vercel ↔ Render cookies and WebSockets)
+- `VAIDH_DEMO_MODE_ENABLED=false` (do not set `VAIDH_DEMO_PASSWORD` when disabled)
+- **Single worker:** Keep `--workers 1` and `numInstances: 1` (in-process `RealtimeHub` and rate limiter).
+- **Proxy headers:** `FORWARDED_ALLOW_IPS` retains the secure loopback-only default (`127.0.0.1`) in `backend/Dockerfile` (Compose pins Nginx to `172.28.0.10`). Do not set `*` or guess Render proxy IP ranges. Until Render's exact trusted proxy configuration is verified from live platform documentation/traffic, client IP-based rate limiting may see the proxy address instead of individual end-user IPs.
+- **Health check:** `/api/v1/health/ready` (liveness: `/api/v1/health/live`). `backend/Dockerfile` binds dynamically to Render's runtime `${PORT:-8000}`.
+
+### Vercel Frontend (`https://vaidh-kappa.vercel.app`)
+- Set `NEXT_PUBLIC_API_BASE_URL=https://vaidh.onrender.com` at **build time** (production `next build` fails loudly if missing or blank).
+- **Rebuild** after changing `NEXT_PUBLIC_API_BASE_URL` (values are inlined during build).
+
+### Operational Limitations (Free Tier)
+- **Cold starts & sleep:** Render Free instances sleep when idle and take ~30–60s to wake; WebSockets reconnect via bounded exponential backoff.
+- **Ephemeral filesystem:** All uploaded and edited content must use `VAIDH_STORAGE_BACKEND=database`.
+- **Single-instance WebSockets & rate limiting:** State lives in process memory; horizontal scaling requires an external broker/store.
+- **PostgreSQL retention & backups:** Free-tier PostgreSQL plans may have expiration windows and tight storage/connection limits; run regular `pg_dump` backups (which include `document_blobs` in database mode) and verify restores against a real PostgreSQL instance.
+- **No external email provider:** Password reset and invitation tokens are not emailed automatically.
 - **Backend dependency scan:** Run `pip-audit` in CI (`.github/workflows/ci.yml`); it is not installed in the local dev venv.

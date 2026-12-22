@@ -45,9 +45,23 @@ import type {
   WorkspaceListingResponse,
 } from "./types";
 
-export const API_BASE =
-  process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/+$/, "") ??
-  "http://localhost:8000";
+export function resolveApiBaseUrl(
+  rawUrl: string | undefined = process.env.NEXT_PUBLIC_API_BASE_URL,
+  nodeEnv: string | undefined = process.env.NODE_ENV,
+): string {
+  const cleaned = rawUrl?.trim().replace(/\/+$/, "") ?? "";
+  if (cleaned) {
+    return cleaned;
+  }
+  if (nodeEnv === "production") {
+    throw new Error(
+      "NEXT_PUBLIC_API_BASE_URL must be configured for production builds.",
+    );
+  }
+  return "http://localhost:8000";
+}
+
+export const API_BASE = resolveApiBaseUrl();
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
