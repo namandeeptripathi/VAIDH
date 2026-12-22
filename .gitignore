@@ -45,8 +45,5 @@ pnpm-debug.log*
 # Original assignment materials
 assignment/
 
-# Supplied legal source documents
-sample_data/sources/
-
 # Root-level archive bundles
 /*.zip
