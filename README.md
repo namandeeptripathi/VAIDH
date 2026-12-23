@@ -1,206 +1,285 @@
-# VAIDH — Legal Document Collaboration Workspace
+# VAIDH
 
-VAIDH is a multi-firm legal document collaboration workspace built for the **Exploration Lab, IIT Kanpur Full Stack Developer Intern** assignment.
+### Secure legal document collaboration and review
 
-> **Current Status:** **Milestones 1–8 Complete, with Subsequent Engineering Hardening.** Core documentation and the Milestone 8 evaluator snapshot (`submission/`) are complete; subsequent work added PostgreSQL 17 integration and backup/restore tests, single-use password reset tokens (`0009`), single-process auth rate limiting, observability/metrics/health probes, reference Docker/Compose/Nginx configs, the Tiptap structured editor, and Playwright E2E tests. No generative LLM, Redis, Kafka, cloud storage, or paid external APIs are required to run or evaluate VAIDH locally. *(Live staging/production deployment has not yet been executed.)*
+[![Backend](https://img.shields.io/badge/backend-FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![Frontend](https://img.shields.io/badge/frontend-Next.js-000000?logo=nextdotjs&logoColor=white)](https://nextjs.org/)
+[![Language](https://img.shields.io/badge/language-TypeScript%20%7C%20Python-blue)](#technology-stack)
+[![License](https://img.shields.io/badge/license-see%20repository-lightgrey)](LICENSE)
 
----
+VAIDH is a secure, multi-firm workspace for managing confidential legal documents and collaborating on matter-specific drafts. It brings document management, structured editing, revision history, review and approval, controlled merging, and realtime activity into one application.
 
-## 1. Problem VAIDH Addresses
-
-Legal teams routinely collaborate across firms, clients, matters, and external reviewers using sensitive drafts that evolve through multiple amendments. Ad-hoc file sharing and generic document tools risk:
-- Accidental cross-firm or unassigned-matter data leakage.
-- Silent overwrites of source agreements or earlier draft revisions.
-- Unapproved edits entering final agreements.
-- Stale edits during concurrent drafting or temporary network disconnects.
-- Unverified AI edits modifying legal wording without human review or source grounding.
-
-VAIDH addresses these risks with backend-enforced tenant isolation, encrypted-at-rest storage, immutable revision DAGs, partner-approved three-way merges, non-authoritative metadata-only realtime sync, and human-reviewed AI suggestions.
+**Live application:** [vaidh-kappa.vercel.app](https://vaidh-kappa.vercel.app)  
+**API service:** [vaidh.onrender.com](https://vaidh.onrender.com)  
+**API readiness:** [Check service health](https://vaidh.onrender.com/api/v1/health/ready)
 
 ---
 
-## 2. Product Vision & Intended Users
+## Why VAIDH
 
-VAIDH is designed for law firms and legal review teams managing confidential matters:
-- **Partners (`partner`):** Full matter access, member/invitation management, editing, review approval, and merge execution.
-- **Editors (`editor`):** Upload source documents, create/edit working drafts and branches, submit review requests, and use AI drafting assistance. Cannot approve reviews, execute merges, or manage members.
-- **Invited Reviewers (`invited_reviewer`):** Read, search, comment, download, and use read-only AI actions on assigned matters only. Cannot upload, edit, branch, request reviews, approve, or merge.
+Legal work often moves between partners, editors, clients, and external reviewers. Email attachments and generic file-sharing workflows make it difficult to maintain clear access boundaries, preserve source documents, understand changes, and ensure that only approved wording reaches a final draft.
 
----
+VAIDH is designed around those requirements:
 
-## 3. Core Capabilities
+- Keep firms and matters isolated through server-side authorization.
+- Preserve uploaded source documents and immutable revision history.
+- Make edits reviewable before they are merged into a shared document.
+- Protect sensitive document content at rest.
+- Support collaboration without broadcasting legal document contents over realtime channels.
+- Keep AI-assisted actions reviewable and under human control.
 
-- **Firm & matter workspaces with RBAC:** Deny-by-default authorization checking live firm and matter memberships on every request; non-leaking `404` for cross-firm/unassigned access and `403` for insufficient role permissions.
-- **Secure document storage, preview & source references:** `.pdf` and `.docx` upload validation (magic bytes, structure, zip-bomb guard), AES-256-GCM encryption at rest, encrypted extracted text for authorized search, inline PDF/structured DOCX preview, RFC 5987 downloads, and revision/block-linked source references.
-- **Structured editing & immutable revision history:** Separate editable working documents from immutable uploaded originals; stable `block_id` structured JSON content; AES-256-GCM encrypted immutable revisions; optimistic concurrency (CAS) with `idempotency_key` replay protection.
-- **Branching, review, approval & three-way merge:** Named branches, review lifecycle tied to exact source/target revisions, partner approval bound to `resolved_content_sha256`, block-level three-way merge with explicit conflict resolution, and immutable merge records.
-- **Realtime collaboration & presence:** Authenticated, Origin-checked metadata-only WebSocket sync (`sync_seq`, `revision_saved`, `branch_created`, `branch_merged`, `comment_updated`, `reference_updated`, `review_updated`), live recipient revocation checks, and read-only reviewer presence.
-- **Tab-scoped offline recovery:** Strictly in-memory pending save buffer (zero legal content in `localStorage`/`sessionStorage`/`IndexedDB`) preserving unsaved blocks, `base_revision_id`, and `idempotency_key` across disconnects while the tab stays open.
-- **AI-assisted document intelligence (deterministic local prototype):** Zero-network Python rule engine (`local_deterministic`) behind `AIServiceProtocol` supporting `rewrite_text`, `summarize_document`, `identify_issues`, and `compare_versions` with context allowlists, prompt-injection warnings, attempt fencing, explicit human accept/reject/undo, and `Cache-Control: no-store`. *(Not a generative LLM.)*
+## Features
 
----
+### Firm, client, and matter workspaces
+- Organize work by firm and matter.
+- Manage partner, editor, and invited-reviewer access.
+- Enforce role and matter membership checks on the backend.
+- Return non-disclosing responses for resources outside a user's access.
 
-## 4. Technology Stack
+### Secure document management
+- Upload PDF and DOCX files with file-type and structure validation.
+- Encrypt document blobs and sensitive extracted content at rest using AES-256-GCM.
+- Preview supported documents and download authorized originals.
+- Search extracted text within the caller's authorized scope.
+- Link references to source revisions and document blocks.
 
-| Layer | Technologies |
+### Structured editing and revision history
+- Edit structured document content using stable block identifiers.
+- Keep uploaded originals separate from working documents.
+- Store immutable revisions.
+- Use optimistic concurrency checks and idempotency keys to prevent accidental overwrites and duplicate saves.
+
+### Branches, reviews, and controlled merges
+- Create named branches for independent drafting.
+- Submit changes for review against specific revisions.
+- Bind partner approval to the exact reviewed content.
+- Merge using block-level three-way comparison and explicit conflict resolution.
+- Retain immutable merge records.
+
+### Realtime collaboration
+- Use authenticated, Origin-checked WebSocket connections.
+- Broadcast metadata and activity events rather than legal document contents.
+- Check access and membership during realtime operations.
+- Support presence and updates for matter collaborators.
+
+### Offline edit recovery
+- Keep pending edits in an in-memory buffer while the browser tab remains open.
+- Preserve the base revision and idempotency information for safe retry.
+- Do not persist legal document content in localStorage, sessionStorage, or IndexedDB.
+
+### AI-assisted document tools
+- Provide rewrite, summary, issue-identification, and version-comparison actions through a deterministic local rule engine.
+- Apply context allowlists and prompt-injection warnings.
+- Require explicit human acceptance or rejection of suggested changes.
+
+> **AI implementation note:** The current implementation is a deterministic, local Python prototype. It does not call a generative LLM or an external AI API.
+
+## Application preview
+
+The production application is available at **[vaidh-kappa.vercel.app](https://vaidh-kappa.vercel.app)**.
+
+For a local walkthrough, use the seeded demo users described below. The password is configured through the `VAIDH_DEMO_PASSWORD` environment variable; it is not published in this repository.
+
+## User roles
+
+| Role | Capabilities |
 | --- | --- |
-| **Frontend** | Next.js 15 (App Router), React 19, TypeScript 5.7 |
-| **Backend** | Python 3.11+ (tested on 3.12), FastAPI, SQLAlchemy 2.x, Pydantic v2, Alembic |
-| **Database** | SQLite (local dev; `PRAGMA foreign_keys = ON`, WAL mode, `busy_timeout = 5000`); PostgreSQL 17 supported & tested for deployment |
-| **Security** | Argon2id (`argon2-cffi`), SHA-256 hashed opaque session tokens (`HttpOnly` + `SameSite=Lax`), single-use hashed password reset tokens, in-memory rate limiting, AES-256-GCM (`cryptography`) with purpose-bound AAD & multi-key ring support |
-| **Document Parsing** | `pypdf` (PDF), `python-docx` (DOCX) |
-| **Observability** | Structured logging with `X-Request-ID` correlation, `/api/v1/health/live`, `/api/v1/health/ready`, and internal-only `/api/v1/metrics` |
-| **Deployment** | Reference `backend/Dockerfile`, `frontend/Dockerfile`, `docker-compose.prod.yml`, and `deploy/nginx/vaidh.conf` (not yet verified on a live staging server) |
-| **Testing** | `pytest` + `httpx` / FastAPI `TestClient` (backend, SQLite & PostgreSQL integration); Node `--experimental-strip-types --test` & Playwright E2E (frontend) |
+| **Partner** | Matter access, member and invitation management, editing, review approval, and merge execution |
+| **Editor** | Upload documents, create and edit drafts and branches, submit reviews, and use drafting assistance |
+| **Invited reviewer** | Read, search, comment, and download within assigned matters; use permitted read-only AI actions |
 
----
+Permissions are enforced by the backend. Hiding a frontend control is not treated as an authorization boundary.
 
-## 5. Architecture Overview
+## Technology stack
 
-- `frontend/` — Next.js App Router UI with typed API client (`credentials: "include"`, `cache: "no-store"`), WebSocket hook, and in-memory offline buffer.
-- `backend/` — FastAPI REST + WebSocket API (`/api/v1`), centralized `AuthorizationService`, SQLAlchemy ORM models, Alembic migrations (`0001`–`0009`), repeatable seed/import CLIs, deterministic local AI service, observability & backup utilities, Docker build, and pytest suite.
-- `deploy/` & `docker-compose.prod.yml` — Reference single-host production-oriented Compose topology and Nginx reverse-proxy config with TLS termination and edge rate limiting.
-- `sample_data/` — Authoritative assignment `seed_data.json`, `ai_cases.json`, `source_manifest.json`, and 9 source documents under `sample_data/sources/`.
-- `docs/` — Canonical technical, security, setup, walkthrough, deployment, operations runbook, and ADR documentation.
-- `submission/` — Preserved Milestone 8 evaluator-facing documentation snapshot plus `SUBMISSION_CHECKLIST.md` (not auto-synchronized with post-M8 additions).
-- `scripts/` — Helper script (`reset_db.sh`).
+| Area | Technologies |
+| --- | --- |
+| Frontend | Next.js App Router, React, TypeScript |
+| Backend | Python, FastAPI, SQLAlchemy, Pydantic |
+| Database and migrations | SQLite for local development; PostgreSQL for production, Alembic |
+| Authentication | Argon2id password hashing, opaque hashed session tokens, secure HTTP-only cookies |
+| Encryption | AES-256-GCM with purpose-bound associated data and key-ring support |
+| Document processing | pypdf, python-docx |
+| Realtime | WebSockets with authenticated, metadata-only events |
+| Testing | pytest, HTTPX, Node test runner, Playwright |
+| Deployment | Vercel frontend, Render backend; Docker/Compose and Nginx deployment configuration |
 
-See [docs/ARCHITECTURE_OVERVIEW.md](docs/ARCHITECTURE_OVERVIEW.md) for architecture diagrams and end-to-end data flows.
+## Architecture
 
----
+The repository is organized into the following main areas:
 
-## 6. Quick Start (Prerequisites, Install & Run)
+```text
+.
+├── backend/                 # FastAPI application, models, services, migrations, tests
+├── frontend/                # Next.js application and browser tests
+├── docs/                    # Architecture, setup, security, and operations documentation
+├── deploy/                  # Deployment and reverse-proxy configuration
+├── sample_data/             # Seed data and sample source documents
+├── submission/              # Supporting project documentation
+├── scripts/                 # Developer utility scripts
+└── docker-compose.prod.yml  # Reference production Compose configuration
+```
 
-**Prerequisites:** Python 3.11+ (tested on 3.12 via `uv`) and Node.js 20+ (frontend unit tests use Node's `--experimental-strip-types`).
+The backend exposes the versioned REST API under `/api/v1` and provides authenticated WebSocket endpoints for collaboration. In production, the frontend routes API requests through its same-origin proxy to the backend.
+
+For diagrams and component-level details, see [Architecture Overview](docs/ARCHITECTURE_OVERVIEW.md).
+
+## Run locally
+
+### Prerequisites
+
+- Python 3.11 or later
+- [uv](https://docs.astral.sh/uv/)
+- Node.js 20 or later
+- npm
+
+### 1. Configure the environment
+
+From the repository root:
 
 ```bash
-# 1. Environment config (optional local overrides)
 cp .env.example .env
+```
 
-# 2. Backend setup
+Review the values in `.env.example`. For local development, the example configuration provides SQLite defaults. Do not use development credentials or keys in a public deployment.
+
+### 2. Set up the backend
+
+```bash
 cd backend
+
 uv venv .venv
 uv pip install --python .venv/bin/python -e ".[dev]"
 
-# 3. Generate local AES-256-GCM storage key outside the repository (~/.vaidh/vaidh_storage.key, mode 0600)
+# Generate a local storage-encryption key
 .venv/bin/python -m app.services.storage --generate-key
 
-# 4. Migrate database, seed accounts/matters, and import encrypted sample source files
+# Create/update the database schema and load sample data
 .venv/bin/alembic upgrade head
 .venv/bin/python -m app.seed
 .venv/bin/python -m app.import_sources --import-db
 
-# 5. Start backend API (http://localhost:8000)
+# Start the API
 .venv/bin/uvicorn app.main:app --reload --port 8000
 ```
+
+The API is available at [http://localhost:8000](http://localhost:8000).
+
+### 3. Set up the frontend
 
 In a second terminal:
 
 ```bash
 cd frontend
 npm install
-npm run dev   # http://localhost:3000
+npm run dev
 ```
 
-Key environment variables (from `.env.example`):
-- `VAIDH_DATABASE_URL` (default in `.env.example`: `sqlite:///./vaidh.db`, resolved relative to `backend/`)
-- `VAIDH_FRONTEND_ORIGIN` (default: `http://localhost:3000`)
-- `VAIDH_DEMO_PASSWORD` (default local dev value in `.env.example`)
-- `VAIDH_STORAGE_ROOT` / `VAIDH_STORAGE_KEY_FILE` (default: `~/.vaidh/storage` and `~/.vaidh/vaidh_storage.key`)
-- `NEXT_PUBLIC_API_BASE_URL` (default: `http://localhost:8000`)
+The web application is available at [http://localhost:3000](http://localhost:3000).
 
-Full clean-checkout and troubleshooting guide: [docs/SETUP_AND_EVALUATION.md](docs/SETUP_AND_EVALUATION.md).
+### Environment configuration
 
----
+The main configuration variables include:
 
-## 7. Demo Accounts (Authoritative Seed Data)
+| Variable | Purpose |
+| --- | --- |
+| `VAIDH_DATABASE_URL` | Database connection string |
+| `VAIDH_FRONTEND_ORIGIN` | Allowed frontend origin |
+| `VAIDH_DEMO_PASSWORD` | Password used by seeded demo accounts |
+| `VAIDH_STORAGE_ROOT` | Encrypted document storage directory |
+| `VAIDH_STORAGE_KEY_FILE` | Local storage-key file path |
+| `VAIDH_STORAGE_KEY_ID` / `VAIDH_STORAGE_KEY_B64` | Storage encryption key configuration |
+| `NEXT_PUBLIC_API_BASE_URL` | Backend API base URL used by the frontend |
 
-All local demo accounts use the password set in `VAIDH_DEMO_PASSWORD` (`.env.example` default: `vaidh-local-demo-pass`, hashed with Argon2id in SQLite). Local prototype credentials only — do not reuse for real accounts.
+Use the full configuration reference in [.env.example](.env.example) and the [Setup and Evaluation Guide](docs/SETUP_AND_EVALUATION.md). Keep production secrets outside source control.
 
-| User ID | Name | Email | Firm | Matter Access |
-| --- | --- | --- | --- | --- |
-| `A-PARTNER` | Maya Sen | `maya@mehtarao.example` | `Mehta & Rao Legal` (`FIRM-A`) | `A-ACQ-001` (`partner`), `A-RESTRICTED-002` (`partner`) |
-| `A-EDITOR-1` | Arjun Rao | `arjun@mehtarao.example` | `Mehta & Rao Legal` (`FIRM-A`) | `A-ACQ-001` (`editor`), `A-RESTRICTED-002` (`editor`) |
-| `A-EDITOR-2` | Nisha Verma | `nisha@mehtarao.example` | `Mehta & Rao Legal` (`FIRM-A`) | `A-ACQ-001` (`editor`) |
-| `A-REVIEWER` | Kabir Das | `kabir@reviewer.example` | `Mehta & Rao Legal` (`FIRM-A`) | `A-ACQ-001` (`invited_reviewer`) |
-| `B-MEMBER` | Leena Shah | `leena@iyermenon.example` | `Iyer & Menon Associates` (`FIRM-B`) | `B-MATTER-001` (`partner`) |
+## Demo users
 
----
+The seed data creates sample users across two firms and multiple matter roles.
 
-## 8. Testing & Verification
+| Email | Role | Firm |
+| --- | --- | --- |
+| `maya@mehtarao.example` | Partner | Mehta & Rao Legal |
+| `arjun@mehtarao.example` | Editor | Mehta & Rao Legal |
+| `nisha@mehtarao.example` | Editor | Mehta & Rao Legal |
+| `kabir@reviewer.example` | Invited reviewer | Mehta & Rao Legal |
+| `leena@iyermenon.example` | Partner | Iyer & Menon Associates |
+
+All seeded users use the local `VAIDH_DEMO_PASSWORD` value. Configure a strong, private password for any shared or deployed demo environment. Never commit the password to the repository.
+
+## Tests and quality checks
+
+### Backend
 
 ```bash
-# Backend automated test suite (SQLite: 171 passed, 7 PG-only skipped)
-cd backend && .venv/bin/pytest -v
+cd backend
+.venv/bin/pytest
+```
 
-# Optional real PostgreSQL 17 integration & backup/restore tests (requires disposable DB)
-# VAIDH_TEST_POSTGRES_URL="postgresql+psycopg://vaidh_test@localhost:55432/vaidh_pg_test" \
-#   .venv/bin/pytest tests/test_postgres_integration.py tests/test_backup_recovery.py -v
+PostgreSQL integration tests can be run against a disposable PostgreSQL test database by setting `VAIDH_TEST_POSTGRES_URL`, as described in the test configuration and setup documentation.
 
-# Frontend unit tests (69 tests), typecheck, and production build
-# Note: stop `npm run dev` before running `npm run build`
+### Frontend
+
+```bash
 cd frontend
 npm test
 npm run typecheck
 npm run build
-# Optional Playwright E2E suite: npm run test:e2e
 ```
 
-Health check: `GET http://localhost:8000/api/v1/health`
+The browser-based end-to-end suite is available through the frontend Playwright test script.
 
----
+### CI
 
-## 9. Important Security Design Decisions
+GitHub Actions runs backend tests, frontend tests and build checks, and container/Compose validation. See the [Actions workflow](.github/workflows) for the current pipeline.
 
-- **Deny-by-default authorization** evaluated from live DB rows on every HTTP request and WebSocket connect/ping/sync/presence/broadcast.
-- **Cross-firm non-disclosure:** unauthorized or unassigned matter/document access returns `404 Not Found` (`"Resource not found."`).
-- **AES-256-GCM at rest with purpose-bound AAD** for private file blobs, extracted text, revisions, comments, references, review comments/approval notes, merge resolutions, and all sensitive AI fields; keys live outside the repository.
-- **Immutable history & CAS:** SQLAlchemy `before_update` listeners prevent updates to `DocumentRevision`, `ReviewApproval`, and `MergeRecord`; saves and merges use atomic conditional updates and idempotency keys.
-- **Zero browser storage for legal content:** No `localStorage`, `sessionStorage`, or `IndexedDB` caching of document text or tokens.
-- **Metadata-only WebSockets** with exact `Origin` CSWSH protection and `Cache-Control: no-store` on sensitive REST and AI error responses.
+## Security
 
-Detailed security posture: [docs/SECURITY_AND_ENGINEERING.md](docs/SECURITY_AND_ENGINEERING.md).
+Security is a core design requirement, not an optional frontend feature.
 
----
+- **Authorization:** Deny-by-default, backend-enforced firm and matter membership checks.
+- **Password storage:** Argon2id password hashing.
+- **Sessions:** Opaque session tokens stored as hashes; cookies are HTTP-only and secure in production.
+- **Encryption at rest:** AES-256-GCM for document blobs and sensitive content, with purpose-bound associated data.
+- **Key management:** Encryption keys are configured outside the repository and support key rotation through a key ring.
+- **Revision integrity:** Immutable revision, approval, and merge records with concurrency controls.
+- **Realtime protection:** Authenticated WebSockets with Origin checks and metadata-only events.
+- **Browser storage:** Legal document content and session tokens are not stored in browser local or session storage.
+- **Operational controls:** Health/readiness endpoints, structured request logging, request correlation, and protected metrics.
 
-## 10. Known Limitations
+Read [Security and Engineering](docs/SECURITY_AND_ENGINEERING.md) for implementation details and [Operations Runbook](docs/OPERATIONS_RUNBOOK.md) for operational guidance.
 
-- **Local deterministic AI prototype:** Rule-based Python engine behind `AIServiceProtocol` — not a generative LLM.
-- **Single-process in-memory `RealtimeHub`:** Does not synchronize across multiple backend worker processes without an external broker.
-- **Tab-lifetime offline buffer:** Pending edits live strictly in memory (zero browser storage) and do not survive tab closure or browser crash.
-- **SQLite metadata file:** Sensitive text columns and file blobs are AES-256-GCM encrypted, but non-sensitive SQLite metadata (IDs, filenames, firm/matter names, emails, audit metadata) remains plaintext; SQLite itself is not full-database encrypted.
-- **In-process rate limiting & local dev defaults:** Auth rate limiting uses a single-process sliding window (`SlidingWindowRateLimiter`); TLS termination is handled by the reverse proxy (e.g. `deploy/nginx/vaidh.conf`), not by Uvicorn directly.
-- **Deployment verification scope:** Automated backend (171 SQLite + 7 PostgreSQL 17), frontend (69 unit), typecheck, build, and `pip-audit`/`npm audit` checks pass locally; container image builds, `nginx -t`, and live staging verification still require a Docker/staging environment (see [docs/PRODUCTION_DEPLOYMENT.md](docs/PRODUCTION_DEPLOYMENT.md) and [docs/OPERATIONS_RUNBOOK.md](docs/OPERATIONS_RUNBOOK.md)).
+## Known limitations
 
-Full trade-off breakdown: [docs/TECHNICAL_DECISIONS_AND_LIMITATIONS.md](docs/TECHNICAL_DECISIONS_AND_LIMITATIONS.md).
+- The AI functionality is deterministic and local; it is not a generative LLM integration.
+- The realtime hub is in-process. Multi-worker deployments need a shared broker to distribute events across processes.
+- Offline recovery is limited to the lifetime of the open browser tab; closing the tab discards the in-memory pending buffer.
+- SQLite is intended for local development. Sensitive content is encrypted at the application layer, but ordinary database metadata is not full-database encrypted.
+- Production deployments should use managed secrets and encryption-key handling, durable backups, and an operationally appropriate multi-worker architecture.
 
----
+## Documentation
 
-## 11. Documentation Index
-
-| Document | Purpose |
+| Guide | Description |
 | --- | --- |
-| [docs/SETUP_AND_EVALUATION.md](docs/SETUP_AND_EVALUATION.md) | Clean-checkout setup, env vars, key init, migration, seeding, testing, troubleshooting |
-| [docs/ARCHITECTURE_OVERVIEW.md](docs/ARCHITECTURE_OVERVIEW.md) | System architecture, Mermaid diagrams, and data flows |
-| [docs/SECURITY_AND_ENGINEERING.md](docs/SECURITY_AND_ENGINEERING.md) | Security controls, encryption, authorization, and production hardening limits |
-| [docs/FEATURE_WALKTHROUGH.md](docs/FEATURE_WALKTHROUGH.md) | Practical step-by-step walkthrough of all 6 evaluator workflows |
-| [docs/TECHNICAL_DECISIONS_AND_LIMITATIONS.md](docs/TECHNICAL_DECISIONS_AND_LIMITATIONS.md) | Architectural trade-offs, ADR links, verified vs. unverified items, future work |
-| [docs/architecture/DECISIONS.md](docs/architecture/DECISIONS.md) | Historical Architecture Decision Records (`ADR-001`–`ADR-013`) |
-| [docs/ai/](docs/ai/) | AI system spec, context schema, actions, guardrails, review workflow, and evaluation |
-| [docs/milestone8_report.md](docs/milestone8_report.md) | Milestone 8 documentation audit & submission-readiness report |
+| [Setup and Evaluation](docs/SETUP_AND_EVALUATION.md) | Local setup, configuration, seeding, tests, and troubleshooting |
+| [Architecture Overview](docs/ARCHITECTURE_OVERVIEW.md) | Components, architecture diagrams, and data flows |
+| [Security and Engineering](docs/SECURITY_AND_ENGINEERING.md) | Authentication, authorization, encryption, and security controls |
+| [Feature Walkthrough](docs/FEATURE_WALKTHROUGH.md) | Guided walkthrough of the main application workflows |
+| [Technical Decisions and Limitations](docs/TECHNICAL_DECISIONS_AND_LIMITATIONS.md) | Design trade-offs and known limitations |
+| [Operations Runbook](docs/OPERATIONS_RUNBOOK.md) | Operational procedures and service checks |
+| [Production Deployment](docs/PRODUCTION_DEPLOYMENT.md) | Deployment configuration and guidance |
+| [AI documentation](docs/ai/) | AI service design, context, actions, and guardrails |
 
----
+## Contributing
 
-## 12. Future Improvements
+1. Fork the repository.
+2. Create a focused feature branch.
+3. Add or update tests for your change.
+4. Run the relevant backend and frontend checks.
+5. Open a pull request describing the change and its impact.
 
-- External pub/sub broker (e.g., Redis/PostgreSQL LISTEN-NOTIFY) behind `RealtimeBroker` for multi-worker deployments.
-- Managed KMS/HSM encryption keys, full-disk/database encryption, and live staging verification for PostgreSQL 17 deployments (PostgreSQL 17 integration and backup/restore drills are currently tested only against disposable local/CI clusters).
-- Distributed/multi-worker auth rate limiting, account lockout, and dedicated CSRF token option for cross-site deployments (single-process `SlidingWindowRateLimiter` and edge Nginx `limit_req` config are already implemented).
-- Optional pluggable LLM provider implementing `AIServiceProtocol` behind the existing guardrail and human-review layer.
-- Full CI/staging integration for the existing Playwright browser E2E suite (`frontend/e2e/`) plus parallel concurrency stress tests.
+Please do not include real client documents, credentials, encryption keys, session tokens, or other confidential data in issues, commits, or pull requests.
 
----
+## License
 
-## 13. Submission Notes
-
-The `submission/` directory contains a clean, evaluator-ready documentation package mirroring the canonical files in `docs/` plus `submission/SUBMISSION_CHECKLIST.md`. Canonical source documents remain in root `README.md` and `docs/`. No secrets, `.env` files, private keys, SQLite `.db` files, `.venv`, `node_modules`, `.next`, caches, or the original assignment ZIP are included in `submission/`.
+See the [LICENSE](LICENSE) file for the applicable license.
