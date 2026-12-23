@@ -223,4 +223,72 @@ describe("API client HTTP 204, JSON, and error handling (H-1)", () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("calls /api/v1/clients and /api/v1/matters for client and matter creation", async () => {
+    const originalFetch = globalThis.fetch;
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    setCsrfToken("csrf-partner-1");
+
+    globalThis.fetch = async (url, init) => {
+      calls.push({
+        url: String(url),
+        method: init?.method ?? "GET",
+        body: typeof init?.body === "string" ? init.body : undefined,
+      });
+      if (String(url).startsWith("/api/v1/clients") && (init?.method ?? "GET") === "GET") {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (String(url) === "/api/v1/clients" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            id: "CLIENT-1",
+            firm_id: "FIRM-A",
+            firm_name: "Mehta & Rao Legal",
+            name: "Vindhya Energy",
+            created_at: "2026-12-23T00:00:00Z",
+          }),
+          { status: 201, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          id: "MTR-001",
+          name: "Vindhya PPA",
+          description: "",
+          firm_id: "FIRM-A",
+          firm_name: "Mehta & Rao Legal",
+          client_name: "Vindhya Energy",
+          status: "active",
+          role: "partner",
+          permissions: ["matter.read"],
+        }),
+        { status: 201, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    try {
+      await api.listClients("FIRM-A");
+      await api.createClient({ name: "Vindhya Energy", firm_id: "FIRM-A" });
+      await api.createMatter({
+        name: "Vindhya PPA",
+        reference: "MTR-001",
+        client_id: "CLIENT-1",
+      });
+
+      assert.deepEqual(
+        calls.map((c) => [c.method, c.url]),
+        [
+          ["GET", "/api/v1/clients?firm_id=FIRM-A"],
+          ["POST", "/api/v1/clients"],
+          ["POST", "/api/v1/matters"],
+        ],
+      );
+    } finally {
+      setCsrfToken(null);
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

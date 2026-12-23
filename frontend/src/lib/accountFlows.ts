@@ -1,6 +1,9 @@
 import type {
+  ClientCreateRequest,
+  FirmSummary,
   InvitationCreateRequest,
   InvitationRole,
+  MatterCreateRequest,
   RegisterRequest,
   UserSummary,
   WorkspaceCreateRequest,
@@ -195,4 +198,119 @@ export function validateInvitationAccept(
     };
   }
   return { ok: true, value: { token: trimmed } };
+}
+
+const MATTER_REF_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$/;
+const MATTER_CREATION_ROLES = new Set(["partner", "editor"]);
+
+export function getMatterCreationFirms(
+  user: Pick<UserSummary, "firms"> | null | undefined,
+): FirmSummary[] {
+  return (user?.firms ?? []).filter((f) => MATTER_CREATION_ROLES.has(f.role));
+}
+
+export function canCreateClientsOrMatters(
+  user: Pick<UserSummary, "firms"> | null | undefined,
+): boolean {
+  return getMatterCreationFirms(user).length > 0;
+}
+
+export interface LatestRequestGuard {
+  begin: () => number;
+  isCurrent: (token: number) => boolean;
+  cancel: () => void;
+}
+
+export function createLatestRequestGuard(): LatestRequestGuard {
+  let latestToken = 0;
+  let cancelled = false;
+  return {
+    begin() {
+      cancelled = false;
+      latestToken += 1;
+      return latestToken;
+    },
+    isCurrent(token: number) {
+      return !cancelled && token === latestToken;
+    },
+    cancel() {
+      cancelled = true;
+      latestToken += 1;
+    },
+  };
+}
+
+export function validateClientCreate(params: {
+  name: string;
+  firmId?: string | null;
+}): ValidationResult<ClientCreateRequest> {
+  const name = params.name.trim().replace(/\s+/g, " ");
+  if (name.length < 2 || name.length > 255) {
+    return {
+      ok: false,
+      error: "Client name must be between 2 and 255 characters.",
+    };
+  }
+  const firmId = params.firmId?.trim() || null;
+  return {
+    ok: true,
+    value: firmId ? { name, firm_id: firmId } : { name },
+  };
+}
+
+export function validateMatterCreate(params: {
+  name: string;
+  reference: string;
+  clientId: string;
+  description: string;
+  status: string;
+  firmId?: string | null;
+}): ValidationResult<MatterCreateRequest> {
+  const name = params.name.trim().replace(/\s+/g, " ");
+  if (name.length < 2 || name.length > 255) {
+    return {
+      ok: false,
+      error: "Matter name must be between 2 and 255 characters.",
+    };
+  }
+
+  const rawRef = params.reference.trim();
+  if (rawRef && !MATTER_REF_RE.test(rawRef)) {
+    return {
+      ok: false,
+      error:
+        "Matter reference must be 2–64 characters using letters, numbers, hyphens, or underscores.",
+    };
+  }
+
+  const clientId = params.clientId.trim();
+  if (!clientId) {
+    return {
+      ok: false,
+      error: "Select or create a client for this matter.",
+    };
+  }
+
+  const description = params.description.trim();
+  if (description.length > 4000) {
+    return {
+      ok: false,
+      error: "Description must be at most 4000 characters.",
+    };
+  }
+
+  const normalizedStatus = params.status === "open" ? "open" : "active";
+  const firmId = params.firmId?.trim() || null;
+
+  return {
+    ok: true,
+    value: {
+      name,
+      reference: rawRef ? rawRef.toUpperCase() : null,
+      client_id: clientId,
+      description,
+      status: normalizedStatus,
+      ...(firmId ? { firm_id: firmId } : {}),
+    },
+  };
 }

@@ -64,6 +64,15 @@ export default function MattersPage() {
     }
   }, [router]);
 
+  const refreshMatters = useCallback(async () => {
+    try {
+      const authorizedMatters = await api.listMatters();
+      setMatters(authorizedMatters);
+    } catch {
+      // Non-fatal: navigation to newly created matter proceeds cleanly.
+    }
+  }, []);
+
   useEffect(() => {
     loadMatters();
   }, [loadMatters]);
@@ -202,7 +211,11 @@ export default function MattersPage() {
               </p>
             </section>
 
-            <MattersSection matters={matters} />
+            <MattersSection
+              matters={matters}
+              user={user}
+              onMattersUpdated={refreshMatters}
+            />
           </div>
         </main>
       </div>

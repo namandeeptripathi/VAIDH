@@ -81,6 +81,28 @@ export interface MemberRemoveResponse {
   user_id: string;
 }
 
+export interface ClientSummary {
+  id: string;
+  firm_id: string;
+  firm_name: string;
+  name: string;
+  created_at: string;
+}
+
+export interface ClientCreateRequest {
+  name: string;
+  firm_id?: string | null;
+}
+
+export interface MatterCreateRequest {
+  name: string;
+  reference?: string | null;
+  client_id: string;
+  description?: string;
+  status?: "active" | "open";
+  firm_id?: string | null;
+}
+
 export interface MatterSummary {
   id: string;
   name: string;

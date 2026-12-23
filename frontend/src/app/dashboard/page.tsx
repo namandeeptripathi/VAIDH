@@ -82,6 +82,15 @@ export default function DashboardPage() {
     }
   }, [router]);
 
+  const refreshMatters = useCallback(async () => {
+    try {
+      const authorizedMatters = await api.listMatters();
+      setMatters(authorizedMatters);
+    } catch {
+      // Non-fatal: navigation to newly created matter proceeds cleanly.
+    }
+  }, []);
+
   useEffect(() => {
     loadDashboard();
   }, [loadDashboard]);
@@ -271,6 +280,8 @@ export default function DashboardPage() {
             {/* Matter Management Section */}
             <MattersSection
               matters={matters}
+              user={user}
+              onMattersUpdated={refreshMatters}
               eyebrow="Register"
               heading="Authorized matters"
               headingId="matters-heading"

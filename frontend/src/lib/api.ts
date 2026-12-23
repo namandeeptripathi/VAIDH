@@ -7,6 +7,8 @@ import type {
   BranchDetail,
   UndoAISuggestionResponse,
   BranchSummary,
+  ClientCreateRequest,
+  ClientSummary,
   CommentItem,
   ConflictResolutionInput,
   DemoStatusResponse,
@@ -20,6 +22,7 @@ import type {
   InvitationCreateRequest,
   InvitationCreateResponse,
   LoginResponse,
+  MatterCreateRequest,
   MatterDetail,
   MatterMemberItem,
   MatterSummary,
@@ -192,8 +195,24 @@ export const api = {
       body: JSON.stringify(payload),
     });
   },
+  listClients(firmId?: string): Promise<ClientSummary[]> {
+    const query = firmId ? `?firm_id=${encodeURIComponent(firmId)}` : "";
+    return request<ClientSummary[]>(`/api/v1/clients${query}`);
+  },
+  createClient(payload: ClientCreateRequest): Promise<ClientSummary> {
+    return request<ClientSummary>("/api/v1/clients", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
   listMatters(): Promise<MatterSummary[]> {
     return request<MatterSummary[]>("/api/v1/matters");
+  },
+  createMatter(payload: MatterCreateRequest): Promise<MatterDetail> {
+    return request<MatterDetail>("/api/v1/matters", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
   },
   getMatter(matterId: string): Promise<MatterDetail> {
     return request<MatterDetail>(`/api/v1/matters/${encodeURIComponent(matterId)}`);

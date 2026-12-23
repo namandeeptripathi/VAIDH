@@ -1,12 +1,25 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
+import {
+  CreateClientModal,
+  CreateMatterModal,
+} from "@/components/MatterAndClientModals";
 import { MatterTable } from "@/components/MatterTable";
+import { getMatterCreationFirms } from "@/lib/accountFlows";
 import { formatLabel } from "@/lib/format";
-import type { MatterSummary } from "@/lib/types";
+import type {
+  ClientSummary,
+  MatterDetail,
+  MatterSummary,
+  UserSummary,
+} from "@/lib/types";
 
 interface MattersSectionProps {
   matters: MatterSummary[];
+  user?: UserSummary | null;
+  onMattersUpdated?: () => Promise<void> | void;
   eyebrow?: string;
   heading?: string;
   headingId?: string;
@@ -14,13 +27,25 @@ interface MattersSectionProps {
 
 export function MattersSection({
   matters,
+  user,
+  onMattersUpdated,
   eyebrow,
   heading,
   headingId = "matters-heading",
 }: MattersSectionProps) {
+  const router = useRouter();
   const [searchQuery, setSearchQuery] = useState("");
   const [roleFilter, setRoleFilter] = useState<string>("all");
   const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [showClientModal, setShowClientModal] = useState(false);
+  const [showMatterModal, setShowMatterModal] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const eligibleFirms = useMemo(
+    () => getMatterCreationFirms(user),
+    [user],
+  );
+  const canCreate = eligibleFirms.length > 0;
 
   const availableRoles = useMemo(() => {
     const unique = new Set<string>();
@@ -64,13 +89,50 @@ export function MattersSection({
     setStatusFilter("all");
   }
 
+  function handleClientCreated(client: ClientSummary) {
+    setShowClientModal(false);
+    setNotice(`Client "${client.name}" added to ${client.firm_name}.`);
+  }
+
+  async function handleMatterCreated(matter: MatterDetail) {
+    setShowMatterModal(false);
+    await onMattersUpdated?.();
+    router.push(`/matters/${encodeURIComponent(matter.id)}`);
+  }
+
+  const actionButtons = canCreate ? (
+    <div className="vd-matters-actions">
+      <button
+        type="button"
+        className="vd-secondary-btn"
+        onClick={() => {
+          setNotice(null);
+          setShowClientModal(true);
+        }}
+      >
+        + New Client
+      </button>
+      <button
+        type="button"
+        className="vd-btn-primary vd-btn-compact"
+        onClick={() => {
+          setNotice(null);
+          setShowMatterModal(true);
+        }}
+      >
+        <span aria-hidden="true" className="vd-btn-gold-bar" />
+        <span>+ New Matter</span>
+      </button>
+    </div>
+  ) : null;
+
   return (
     <section
       className="vd-matters-section"
       aria-labelledby={heading ? headingId : undefined}
       aria-label={heading ? undefined : "Authorized matters"}
     >
-      {heading && (
+      {heading ? (
         <div className="vd-matters-header">
           <div className="vd-matters-heading-group">
             {eyebrow && (
@@ -92,6 +154,15 @@ export function MattersSection({
               </span>
             </div>
           </div>
+          {actionButtons}
+        </div>
+      ) : (
+        actionButtons && <div className="vd-matters-actions-bar">{actionButtons}</div>
+      )}
+
+      {notice && (
+        <div className="alert-success" role="status">
+          {notice}
         </div>
       )}
 
@@ -218,11 +289,40 @@ export function MattersSection({
               />
             </svg>
           </div>
-          <h3 className="vd-empty-title">No matters available</h3>
-          <p className="vd-empty-message">
-            You do not currently have access to any matters. Contact your firm
-            administrator if you expect an assignment here.
-          </p>
+          {canCreate ? (
+            <>
+              <h3 className="vd-empty-title">No matters yet</h3>
+              <p className="vd-empty-message">
+                Add a client and create your first legal matter to upload encrypted
+                documents, draft revisions, and invite your team.
+              </p>
+              <div className="vd-empty-actions">
+                <button
+                  type="button"
+                  className="vd-btn-primary"
+                  onClick={() => setShowMatterModal(true)}
+                >
+                  <span aria-hidden="true" className="vd-btn-gold-bar" />
+                  <span>Create Matter</span>
+                </button>
+                <button
+                  type="button"
+                  className="vd-secondary-btn"
+                  onClick={() => setShowClientModal(true)}
+                >
+                  Add Client
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <h3 className="vd-empty-title">No matters available</h3>
+              <p className="vd-empty-message">
+                You do not currently have access to any matters. Contact your firm
+                administrator if you expect an assignment here.
+              </p>
+            </>
+          )}
         </div>
       ) : filteredMatters.length === 0 ? (
         <div className="vd-empty-state">
@@ -251,6 +351,25 @@ export function MattersSection({
         </div>
       ) : (
         <MatterTable matters={filteredMatters} />
+      )}
+
+      {showClientModal && (
+        <CreateClientModal
+          eligibleFirms={eligibleFirms}
+          onClose={() => setShowClientModal(false)}
+          onCreated={handleClientCreated}
+        />
+      )}
+
+      {showMatterModal && (
+        <CreateMatterModal
+          eligibleFirms={eligibleFirms}
+          onClose={() => setShowMatterModal(false)}
+          onCreated={handleMatterCreated}
+          onClientCreated={(client) =>
+            setNotice(`Client "${client.name}" added to ${client.firm_name}.`)
+          }
+        />
       )}
     </section>
   );

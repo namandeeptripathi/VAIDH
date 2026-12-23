@@ -48,6 +48,10 @@ class Settings(BaseSettings):
     register_rate_limit_window_seconds: int = 900
     workspace_create_rate_limit_attempts: int = 10
     workspace_create_rate_limit_window_seconds: int = 300
+    client_create_rate_limit_attempts: int = 20
+    client_create_rate_limit_window_seconds: int = 300
+    matter_create_rate_limit_attempts: int = 20
+    matter_create_rate_limit_window_seconds: int = 300
     invitation_create_rate_limit_attempts: int = 20
     invitation_create_rate_limit_window_seconds: int = 300
     invitation_accept_rate_limit_attempts: int = 10

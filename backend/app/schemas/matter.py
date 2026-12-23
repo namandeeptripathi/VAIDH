@@ -1,6 +1,37 @@
-"""Matter and membership schemas."""
+"""Client, matter, and membership schemas."""
 
-from pydantic import BaseModel
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class ClientSummary(BaseModel):
+    id: str
+    firm_id: str
+    firm_name: str
+    name: str
+    created_at: datetime
+
+
+class ClientCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=255)
+    firm_id: str | None = Field(default=None, max_length=64)
+
+
+class MatterCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=255)
+    reference: str | None = Field(default=None, max_length=64)
+    client_id: str = Field(min_length=1, max_length=64)
+    description: str = Field(default="", max_length=4000)
+    status: Literal["active", "open"] = "active"
+    firm_id: str | None = Field(default=None, max_length=64)
 
 
 class MatterSummary(BaseModel):

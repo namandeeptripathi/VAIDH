@@ -2,10 +2,15 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   NON_ENUMERATING_RESET_MESSAGE,
+  canCreateClientsOrMatters,
+  createLatestRequestGuard,
+  getMatterCreationFirms,
   getPostAuthRoute,
   userNeedsOnboarding,
+  validateClientCreate,
   validateInvitationAccept,
   validateInvitationCreate,
+  validateMatterCreate,
   validatePasswordResetConfirm,
   validatePasswordResetRequest,
   validatePasswordStrength,
@@ -222,4 +227,103 @@ test("workspace creation validation and post-auth onboarding routing", () => {
     getPostAuthRoute({ firms: [{ id: "f1", name: "Firm", role: "partner" }] }),
     "/dashboard",
   );
+});
+
+test("client and matter creation validation normalizes and rejects invalid input", () => {
+  assert.deepEqual(validateClientCreate({ name: "  Deccan   Holdings  ", firmId: "firm-1" }), {
+    ok: true,
+    value: { name: "Deccan Holdings", firm_id: "firm-1" },
+  });
+  assert.equal(validateClientCreate({ name: "X" }).ok, false);
+
+  assert.deepEqual(
+    validateMatterCreate({
+      name: "  Master   Services Agreement ",
+      reference: "msa-2026-01",
+      clientId: "CLIENT-1",
+      description: "  Initial draft  ",
+      status: "open",
+      firmId: "firm-1",
+    }),
+    {
+      ok: true,
+      value: {
+        name: "Master Services Agreement",
+        reference: "MSA-2026-01",
+        client_id: "CLIENT-1",
+        description: "Initial draft",
+        status: "open",
+        firm_id: "firm-1",
+      },
+    },
+  );
+  assert.equal(
+    validateMatterCreate({
+      name: "Valid Matter",
+      reference: "",
+      clientId: "",
+      description: "",
+      status: "active",
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validateMatterCreate({
+      name: "Valid Matter",
+      reference: "bad ref!",
+      clientId: "CLIENT-1",
+      description: "",
+      status: "active",
+    }).ok,
+    false,
+  );
+});
+
+test("role gating allows partners and editors to create clients/matters and blocks invited reviewers", () => {
+  assert.equal(canCreateClientsOrMatters(null), false);
+  assert.equal(canCreateClientsOrMatters({ firms: [] }), false);
+  assert.equal(
+    canCreateClientsOrMatters({
+      firms: [{ id: "FIRM-A", name: "Mehta & Rao", role: "invited_reviewer" }],
+    }),
+    false,
+  );
+  assert.equal(
+    canCreateClientsOrMatters({
+      firms: [{ id: "FIRM-A", name: "Mehta & Rao", role: "editor" }],
+    }),
+    true,
+  );
+  assert.equal(
+    canCreateClientsOrMatters({
+      firms: [{ id: "FIRM-A", name: "Mehta & Rao", role: "partner" }],
+    }),
+    true,
+  );
+  assert.deepEqual(
+    getMatterCreationFirms({
+      firms: [
+        { id: "F1", name: "Reviewer Firm", role: "invited_reviewer" },
+        { id: "F2", name: "Editor Firm", role: "editor" },
+        { id: "F3", name: "Partner Firm", role: "partner" },
+      ],
+    }).map((f) => f.id),
+    ["F2", "F3"],
+  );
+});
+
+test("createLatestRequestGuard invalidates stale requests on firm change or unmount", () => {
+  const guard = createLatestRequestGuard();
+  const first = guard.begin();
+  assert.equal(guard.isCurrent(first), true);
+
+  // Switching firms supersedes the earlier in-flight request.
+  const second = guard.begin();
+  assert.equal(guard.isCurrent(first), false);
+  assert.equal(guard.isCurrent(second), true);
+
+  // Unmounting cancels all pending requests.
+  guard.cancel();
+  assert.equal(guard.isCurrent(first), false);
+  assert.equal(guard.isCurrent(second), false);
 });
