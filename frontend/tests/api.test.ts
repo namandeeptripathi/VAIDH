@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { ApiError, api, getCsrfToken, resolveApiBaseUrl, setCsrfToken } from "../src/lib/api.ts";
+import { API_BASE, ApiError, api, getCsrfToken, resolveApiBaseUrl, setCsrfToken } from "../src/lib/api.ts";
 
 describe("API client HTTP 204, JSON, and error handling (H-1)", () => {
   it("handles 204 No Content without throwing a JSON parse error", async () => {
@@ -151,5 +151,76 @@ describe("API client HTTP 204, JSON, and error handling (H-1)", () => {
       () => resolveApiBaseUrl("   ", "production"),
       /NEXT_PUBLIC_API_BASE_URL must be configured for production builds/,
     );
+  });
+
+  it("routes all browser API, document preview, and download calls through the same-origin proxy", async () => {
+    assert.equal(API_BASE, "");
+    assert.equal(api.previewUrl("doc-1"), "/api/v1/documents/doc-1/preview");
+    assert.equal(api.downloadUrl("doc-1"), "/api/v1/documents/doc-1/download");
+
+    const originalFetch = globalThis.fetch;
+    const calls: Array<{ url: string; method: string; credentials?: RequestCredentials; csrf?: string }> = [];
+    setCsrfToken(null);
+
+    globalThis.fetch = async (url, init) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      calls.push({
+        url: String(url),
+        method: init?.method ?? "GET",
+        credentials: init?.credentials,
+        csrf: headers["X-CSRF-Token"],
+      });
+      if (String(url) === "/api/v1/auth/login") {
+        return new Response(
+          JSON.stringify({
+            user: {
+              id: "U-1",
+              email: "maya@mehtarao.example",
+              full_name: "Maya Sen",
+              firms: [{ id: "F-1", name: "Mehta & Rao", role: "partner" }],
+              needs_onboarding: false,
+            },
+            csrf_token: "csrf-login-tok",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json", "X-CSRF-Token": "csrf-login-tok" } },
+        );
+      }
+      if (String(url) === "/api/v1/auth/me") {
+        return new Response(
+          JSON.stringify({
+            id: "U-1",
+            email: "maya@mehtarao.example",
+            full_name: "Maya Sen",
+            firms: [{ id: "F-1", name: "Mehta & Rao", role: "partner" }],
+            needs_onboarding: false,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json", "X-CSRF-Token": "csrf-login-tok" } },
+        );
+      }
+      return new Response(JSON.stringify({ status: "logged_out" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    try {
+      await api.login("maya@mehtarao.example", "secret-pass");
+      await api.me();
+      await api.logout();
+
+      assert.deepEqual(
+        calls.map((c) => [c.method, c.url, c.credentials]),
+        [
+          ["POST", "/api/v1/auth/login", "include"],
+          ["GET", "/api/v1/auth/me", "include"],
+          ["POST", "/api/v1/auth/logout", "include"],
+        ],
+      );
+      assert.equal(calls[2]?.csrf, "csrf-login-tok");
+      assert.equal(getCsrfToken(), null);
+    } finally {
+      setCsrfToken(null);
+      globalThis.fetch = originalFetch;
+    }
   });
 });

@@ -26,6 +26,17 @@ from app.security.csrf import (
 
 _req_logger = logging.getLogger("vaidh.http")
 
+# Pre-auth / session-establishing routes establish or reset a session without an
+# existing in-memory CSRF token; Origin/Referer validation still protects them.
+_CSRF_TOKEN_EXEMPT_PATHS = frozenset(
+    {
+        "/api/v1/auth/login",
+        "/api/v1/auth/register",
+        "/api/v1/auth/password-reset/request",
+        "/api/v1/auth/password-reset/confirm",
+    }
+)
+
 
 def create_app() -> FastAPI:
     settings = get_settings()
@@ -42,15 +53,6 @@ def create_app() -> FastAPI:
         version="0.7.0",
         description="Legal document collaboration workspace backend (Milestones 1–6, Milestone 7 QA).",
         lifespan=lifespan,
-    )
-
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=[settings.frontend_origin],
-        allow_credentials=True,
-        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Content-Type", "Accept", "X-Request-ID", CSRF_HEADER_NAME],
-        expose_headers=["X-Request-ID", CSRF_HEADER_NAME],
     )
 
     @app.middleware("http")
@@ -87,7 +89,11 @@ def create_app() -> FastAPI:
                     )
 
             # 2. Session-bound HMAC CSRF token check for cookie-authenticated mutations.
-            raw_cookie = request.cookies.get(live_settings.session_cookie_name)
+            raw_cookie = (
+                None
+                if request.url.path in _CSRF_TOKEN_EXEMPT_PATHS
+                else request.cookies.get(live_settings.session_cookie_name)
+            )
             if raw_cookie:
                 override = request.app.dependency_overrides.get(get_db)
                 if override is not None:
@@ -120,6 +126,17 @@ def create_app() -> FastAPI:
                         )
 
         return await call_next(request)
+
+    # Register CORSMiddleware after csrf_protection_middleware so CORS wraps CSRF
+    # (Starlette applies middleware LIFO) and adds CORS headers to 403 responses.
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[settings.frontend_origin],
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "Accept", "X-Request-ID", CSRF_HEADER_NAME],
+        expose_headers=["X-Request-ID", CSRF_HEADER_NAME],
+    )
 
     @app.middleware("http")
     async def observability_middleware(request, call_next):

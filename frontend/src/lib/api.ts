@@ -61,7 +61,11 @@ export function resolveApiBaseUrl(
   return "http://localhost:8000";
 }
 
-export const API_BASE = resolveApiBaseUrl();
+export const BACKEND_API_BASE = resolveApiBaseUrl();
+
+// Browser requests use the same-origin Next.js/Vercel proxy (`/api/v1/...`) so
+// HttpOnly session cookies are stored as first-party cookies on the frontend origin.
+export const API_BASE = "";
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 

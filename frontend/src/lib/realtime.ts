@@ -84,11 +84,19 @@ export function isTerminalCloseCode(code: number): boolean {
  */
 export function buildDocumentWsUrl(apiBase: string, editableDocId: string): string {
   const trimmed = apiBase.replace(/\/+$/, "");
-  const wsBase = trimmed.startsWith("https://")
-    ? `wss://${trimmed.slice("https://".length)}`
-    : trimmed.startsWith("http://")
-      ? `ws://${trimmed.slice("http://".length)}`
-      : trimmed;
+  let resolvedBase = trimmed;
+  if (!resolvedBase || resolvedBase.startsWith("/")) {
+    const fallbackOrigin =
+      typeof globalThis !== "undefined" && "location" in globalThis && globalThis.location?.origin
+        ? globalThis.location.origin
+        : "http://localhost:8000";
+    resolvedBase = fallbackOrigin.replace(/\/+$/, "");
+  }
+  const wsBase = resolvedBase.startsWith("https://")
+    ? `wss://${resolvedBase.slice("https://".length)}`
+    : resolvedBase.startsWith("http://")
+      ? `ws://${resolvedBase.slice("http://".length)}`
+      : resolvedBase;
   return `${wsBase}/api/v1/ws/editable-documents/${encodeURIComponent(editableDocId)}`;
 }
 

@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { API_BASE } from "@/lib/api";
+import { BACKEND_API_BASE } from "@/lib/api";
 import {
   LOGOUT_EVENT_NAME,
   SyncEventTracker,
@@ -206,7 +206,7 @@ export function useDocumentRealtime({
       clearTimers();
       setConnectionState(hasConnectedOnceRef.current ? "reconnecting" : "connecting");
 
-      const wsUrl = buildDocumentWsUrl(API_BASE, editableDocId);
+      const wsUrl = buildDocumentWsUrl(BACKEND_API_BASE, editableDocId);
       let ws: WebSocket;
       try {
         ws = new WebSocket(wsUrl);

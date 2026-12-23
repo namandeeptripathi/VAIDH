@@ -429,3 +429,73 @@ def test_production_cross_site_cookie_settings_for_vercel_render(db_session: Ses
             assert "samesite=none" in set_cookie
             assert reg.headers.get("access-control-allow-origin") == "https://vaidh-kappa.vercel.app"
             assert reg.headers.get("access-control-allow-credentials") == "true"
+
+
+def test_relogin_with_existing_cookie_and_cors_on_csrf_403(db_session: Session) -> None:
+    with _raw_client(db_session) as raw:
+        origin = get_settings().frontend_origin
+
+        # Missing CSRF token on authenticated mutation still returns 403 WITH CORS headers.
+        reg = raw.post(
+            "/api/v1/auth/register",
+            json={
+                "full_name": "Cookie Holder",
+                "email": "cookie.holder@example.com",
+                "password": "StrongPassword123",
+                "password_confirm": "StrongPassword123",
+            },
+            headers={"Origin": origin},
+        )
+        assert reg.status_code == 201
+
+        no_csrf = raw.post(
+            "/api/v1/workspaces",
+            json={"name": "Blocked Firm"},
+            headers={"Origin": origin},
+        )
+        assert no_csrf.status_code == 403
+        assert no_csrf.json()["error"]["code"] == "csrf_token_invalid"
+        assert no_csrf.headers.get("access-control-allow-origin") == origin
+        assert no_csrf.headers.get("access-control-allow-credentials") == "true"
+
+        # Logout without X-CSRF-Token is still rejected with 403.
+        bad_logout = raw.post("/api/v1/auth/logout", headers={"Origin": origin})
+        assert bad_logout.status_code == 403
+        assert bad_logout.json()["error"]["code"] == "csrf_token_invalid"
+
+        # Re-login with an active session cookie and no X-CSRF-Token succeeds and rotates CSRF token.
+        relogin = raw.post(
+            "/api/v1/auth/login",
+            json={
+                "email": "cookie.holder@example.com",
+                "password": "StrongPassword123",
+            },
+            headers={"Origin": origin},
+        )
+        assert relogin.status_code == 200, relogin.text
+        new_csrf = relogin.headers.get(CSRF_HEADER_NAME)
+        assert new_csrf
+
+        # Subsequent /auth/me authenticates, and logout with the rotated CSRF token revokes it.
+        me = raw.get("/api/v1/auth/me", headers={"Origin": origin})
+        assert me.status_code == 200
+        assert me.json()["email"] == "cookie.holder@example.com"
+
+        logout_ok = raw.post(
+            "/api/v1/auth/logout",
+            headers={"Origin": origin, CSRF_HEADER_NAME: new_csrf},
+        )
+        assert logout_ok.status_code == 200
+        assert raw.get("/api/v1/auth/me").status_code == 401
+
+        # Cross-origin login still returns 403 csrf_origin_mismatch.
+        evil_login = raw.post(
+            "/api/v1/auth/login",
+            json={
+                "email": "cookie.holder@example.com",
+                "password": "StrongPassword123",
+            },
+            headers={"Origin": "https://attacker.example"},
+        )
+        assert evil_login.status_code == 403
+        assert evil_login.json()["error"]["code"] == "csrf_origin_mismatch"

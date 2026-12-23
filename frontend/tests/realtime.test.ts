@@ -43,6 +43,10 @@ describe("realtime URL & close code guards", () => {
     const url = buildDocumentWsUrl("http://localhost:8000", "doc-1");
     assert.equal(url.includes("?"), false);
     assert.equal(url.includes("token"), false);
+    assert.equal(
+      buildDocumentWsUrl("", "doc-1"),
+      "ws://localhost:8000/api/v1/ws/editable-documents/doc-1",
+    );
   });
 
   it("treats 4401, 4403, and 4404 as terminal close codes", () => {
