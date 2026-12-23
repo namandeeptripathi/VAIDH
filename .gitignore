@@ -47,3 +47,8 @@ assignment/
 
 # Root-level archive bundles
 /*.zip
+
+# Production-specific inventory and cleanup files
+/cleanup_tiwari_only.sql
+/phase_a_inventory.sql
+/phase_a_inventory_results.txt
