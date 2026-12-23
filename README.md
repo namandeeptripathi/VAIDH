@@ -5,7 +5,6 @@
 [![Backend](https://img.shields.io/badge/backend-FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![Frontend](https://img.shields.io/badge/frontend-Next.js-000000?logo=nextdotjs&logoColor=white)](https://nextjs.org/)
 [![Language](https://img.shields.io/badge/language-TypeScript%20%7C%20Python-blue)](#technology-stack)
-[![License](https://img.shields.io/badge/license-see%20repository-lightgrey)](LICENSE)
 
 VAIDH is a secure, multi-firm workspace for managing confidential legal documents and collaborating on matter-specific drafts. It brings document management, structured editing, revision history, review and approval, controlled merging, and realtime activity into one application.
 
@@ -76,7 +75,7 @@ VAIDH is designed around those requirements:
 
 ## Application preview
 
-The production application is available at **[vaidh-kappa.vercel.app](https://vaidh-kappa.vercel.app)**.
+The production application is available at **[vaidh-kappa.vercel.app](https://vaidh-kappa.vercel.app)**. The frontend is hosted on Vercel and the API is hosted on Render.
 
 For a local walkthrough, use the seeded demo users described below. The password is configured through the `VAIDH_DEMO_PASSWORD` environment variable; it is not published in this repository.
 
@@ -115,7 +114,6 @@ The repository is organized into the following main areas:
 ├── docs/                    # Architecture, setup, security, and operations documentation
 ├── deploy/                  # Deployment and reverse-proxy configuration
 ├── sample_data/             # Seed data and sample source documents
-├── submission/              # Supporting project documentation
 ├── scripts/                 # Developer utility scripts
 └── docker-compose.prod.yml  # Reference production Compose configuration
 ```
@@ -231,7 +229,7 @@ The browser-based end-to-end suite is available through the frontend Playwright 
 
 ### CI
 
-GitHub Actions runs backend tests, frontend tests and build checks, and container/Compose validation. See the [Actions workflow](.github/workflows) for the current pipeline.
+GitHub Actions runs backend tests, frontend tests and build checks, and container/Compose validation. See the [Actions workflows](.github/workflows) for the current pipeline. The live application uses Vercel and Render; the Docker, Compose, and Nginx files provide an alternative self-hosted deployment configuration.
 
 ## Security
 
@@ -279,7 +277,3 @@ Read [Security and Engineering](docs/SECURITY_AND_ENGINEERING.md) for implementa
 5. Open a pull request describing the change and its impact.
 
 Please do not include real client documents, credentials, encryption keys, session tokens, or other confidential data in issues, commits, or pull requests.
-
-## License
-
-See the [LICENSE](LICENSE) file for the applicable license.
