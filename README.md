@@ -79,6 +79,26 @@ The production application is available at **[vaidh-kappa.vercel.app](https://va
 
 For a local walkthrough, use the seeded demo users described below. The password is configured through the `VAIDH_DEMO_PASSWORD` environment variable; it is not published in this repository.
 
+## Screenshots
+
+<p align="center">
+  <img src="docs/images/dashboard.jpg" alt="VAIDH dashboard showing authorized legal matters" width="100%" />
+</p>
+
+<p align="center"><em>Workspace dashboard with matter access and role information.</em></p>
+
+<p align="center">
+  <img src="docs/images/matter-overview.jpg" alt="VAIDH matter overview with drafting, document repository, and members sections" width="100%" />
+</p>
+
+<p align="center"><em>Matter overview bringing drafting, document management, and team access together.</em></p>
+
+<p align="center">
+  <img src="docs/images/matter-documents.jpg" alt="VAIDH encrypted matter document repository" width="100%" />
+</p>
+
+<p align="center"><em>Document repository with encrypted-at-rest status, preview, and download actions.</em></p>
+
 ## User roles
 
 | Role | Capabilities |
