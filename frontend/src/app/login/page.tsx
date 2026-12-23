@@ -12,7 +12,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { LegalWorkspaceScene } from "@/components/LegalWorkspaceScene";
 import { VaidhMark } from "@/components/VaidhMark";
-import { getPostAuthRoute } from "@/lib/accountFlows";
+import { getPostAuthRoute, resolveSafePostAuthPath } from "@/lib/accountFlows";
 import { formatLabel } from "@/lib/format";
 import { ApiError, api } from "@/lib/api";
 import type { DemoAccountInfo } from "@/lib/types";
@@ -95,6 +95,14 @@ export default function LoginPage() {
   const [phase, setPhase] = useState<Phase>("form");
   const [authenticatedName, setAuthenticatedName] = useState("");
   const [demoAccounts, setDemoAccounts] = useState<DemoAccountInfo[]>([]);
+  const [nextPath, setNextPath] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      const requestedNext = new URLSearchParams(window.location.search).get("next");
+      setNextPath(resolveSafePostAuthPath(requestedNext));
+    }
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -216,7 +224,7 @@ export default function LoginPage() {
         return;
       }
       setStatus("success");
-      startWelcomeTransition(response.user.full_name, getPostAuthRoute(response.user));
+      startWelcomeTransition(response.user.full_name, getPostAuthRoute(response.user, nextPath));
     } catch (err) {
       if (!aliveRef.current) {
         return;
@@ -503,7 +511,9 @@ export default function LoginPage() {
                           flexWrap: "wrap",
                         }}
                       >
-                        <Link href="/register">Create an account</Link>
+                        <Link href={nextPath ? `/register?next=${encodeURIComponent(nextPath)}` : "/register"}>
+                          Create an account
+                        </Link>
                         <Link href="/forgot-password">Forgot password?</Link>
                       </p>
 

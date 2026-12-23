@@ -2,11 +2,12 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { FormEvent, useId, useRef, useState } from "react";
+import { FormEvent, useEffect, useId, useRef, useState } from "react";
 import { LegalWorkspaceScene } from "@/components/LegalWorkspaceScene";
 import { VaidhMark } from "@/components/VaidhMark";
 import {
   PASSWORD_MIN_LENGTH,
+  resolveSafePostAuthPath,
   validateRegistration,
 } from "@/lib/accountFlows";
 import { ApiError, api } from "@/lib/api";
@@ -23,6 +24,14 @@ export default function RegisterPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [nextPath, setNextPath] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      const requestedNext = new URLSearchParams(window.location.search).get("next");
+      setNextPath(resolveSafePostAuthPath(requestedNext));
+    }
+  }, []);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -44,7 +53,7 @@ export default function RegisterPage() {
     setSubmitting(true);
     try {
       await api.register(validated.value);
-      router.replace("/onboarding");
+      router.replace(nextPath === "/invitations/accept" ? "/invitations/accept" : "/onboarding");
     } catch (err) {
       busyRef.current = false;
       setSubmitting(false);
@@ -298,7 +307,10 @@ export default function RegisterPage() {
                 </div>
 
                 <p className="muted-sm" style={{ marginTop: "1rem", textAlign: "center" }}>
-                  Already have an account? <Link href="/login">Sign in</Link>
+                  Already have an account?{" "}
+                  <Link href={nextPath ? `/login?next=${encodeURIComponent(nextPath)}` : "/login"}>
+                    Sign in
+                  </Link>
                 </p>
               </form>
             </section>

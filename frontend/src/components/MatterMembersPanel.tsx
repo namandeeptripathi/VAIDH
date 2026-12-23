@@ -268,6 +268,8 @@ export function MatterMembersPanel({
               </div>
               <p className="muted-sm" style={{ marginTop: "0.35rem" }}>
                 This token is shown once only. It will disappear if you dismiss or refresh the page.
+                Share it securely with the recipient and ask them to sign in or register with that
+                exact email address at <code>/invitations/accept</code>.
               </p>
             </div>
           ) : null}

@@ -110,8 +110,48 @@ export function userNeedsOnboarding(user: Pick<UserSummary, "firms" | "needs_onb
   return user.firms.length === 0;
 }
 
-export function getPostAuthRoute(user: Pick<UserSummary, "firms" | "needs_onboarding">): string {
-  return userNeedsOnboarding(user) ? "/onboarding" : "/dashboard";
+const ALLOWED_POST_AUTH_PATHS = new Set(["/invitations/accept", "/dashboard", "/matters"]);
+
+export function resolveSafePostAuthPath(nextPath: string | null | undefined): string | null {
+  if (!nextPath) return null;
+  const trimmed = nextPath.trim();
+  return ALLOWED_POST_AUTH_PATHS.has(trimmed) ? trimmed : null;
+}
+
+export function getPostAuthRoute(
+  user: Pick<UserSummary, "firms" | "needs_onboarding">,
+  nextPath?: string | null,
+): string {
+  const safeNext = resolveSafePostAuthPath(nextPath);
+  if (safeNext === "/invitations/accept") {
+    return "/invitations/accept";
+  }
+  if (userNeedsOnboarding(user)) {
+    return "/onboarding";
+  }
+  return safeNext ?? "/dashboard";
+}
+
+export function formatInvitationAcceptError(status: number | undefined, serverMessage: string): string {
+  if (status === 404) {
+    return "That invitation token was not found. Double-check the token and try again.";
+  }
+  if (status === 410) {
+    return "This invitation has expired. Ask a matter partner to generate a new invitation token.";
+  }
+  if (status === 409) {
+    if (serverMessage.toLowerCase().includes("already an active member")) {
+      return "You are already an active member of this matter. You can open it directly from your matters list.";
+    }
+    return "This invitation token has already been used and cannot be accepted again.";
+  }
+  if (status === 403) {
+    return `${serverMessage} Make sure you are signed in with the exact invited email address and do not belong to another firm workspace.`;
+  }
+  if (status === 429) {
+    return "Too many invitation attempts. Wait a moment before trying again.";
+  }
+  return serverMessage || "Unable to accept this invitation.";
 }
 
 export function validatePasswordResetRequest(

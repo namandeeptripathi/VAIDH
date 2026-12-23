@@ -29,5 +29,7 @@ class InvitationAcceptRequest(BaseModel):
 class InvitationAcceptResponse(BaseModel):
     status: str
     firm_id: str
+    firm_name: str | None = None
     matter_id: str
+    matter_name: str | None = None
     role: str

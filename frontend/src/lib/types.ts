@@ -71,7 +71,9 @@ export interface InvitationCreateResponse {
 export interface InvitationAcceptResponse {
   status: string;
   firm_id: string;
+  firm_name?: string | null;
   matter_id: string;
+  matter_name?: string | null;
   role: string;
 }
 

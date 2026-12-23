@@ -45,6 +45,7 @@ router = APIRouter(tags=["matters"])
 
 _MATTER_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$")
 _CREATE_ALLOWED_FIRM_ROLES = frozenset({"partner", "editor"})
+_INVITATION_ALLOWED_ROLES = frozenset({"editor", "invited_reviewer"})
 _MATTER_REF_UNAVAILABLE_MSG = "This matter reference is unavailable. Choose another reference."
 
 
@@ -158,7 +159,53 @@ def list_authorized_clients(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[ClientSummary]:
-    """Return clients belonging strictly to the authenticated user's active firm(s)."""
+    """Return clients belonging to active firms where the caller holds a Partner or Editor role."""
+    cleaned_firm_id = firm_id.strip() if firm_id else None
+    if cleaned_firm_id:
+        _resolve_active_firm(
+            db,
+            user,
+            cleaned_firm_id,
+            allowed_roles=_CREATE_ALLOWED_FIRM_ROLES,
+            audit_action="client.list",
+        )
+    else:
+        active_memberships = list(
+            db.scalars(
+                select(FirmMembership).where(
+                    FirmMembership.user_id == user.id,
+                    FirmMembership.status == "active",
+                )
+            ).all()
+        )
+        if not active_memberships:
+            record_audit_event(
+                db,
+                actor_user_id=user.id,
+                action="client.list",
+                outcome="denied",
+                metadata={"reason": "no_active_firm_membership"},
+            )
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Active firm membership is required.",
+            )
+        if not any(m.role in _CREATE_ALLOWED_FIRM_ROLES for m in active_memberships):
+            record_audit_event(
+                db,
+                actor_user_id=user.id,
+                firm_id=active_memberships[0].firm_id,
+                action="client.list",
+                outcome="denied",
+                metadata={"reason": "insufficient_firm_role", "role": active_memberships[0].role},
+            )
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only firm partners or editors can perform this action.",
+            )
+
     stmt = (
         select(Client, Firm.name)
         .join(Firm, Firm.id == Client.firm_id)
@@ -166,19 +213,12 @@ def list_authorized_clients(
             FirmMembership,
             (FirmMembership.firm_id == Client.firm_id)
             & (FirmMembership.user_id == user.id)
-            & (FirmMembership.status == "active"),
+            & (FirmMembership.status == "active")
+            & (FirmMembership.role.in_(_CREATE_ALLOWED_FIRM_ROLES)),
         )
         .order_by(Firm.id, Client.name)
     )
-    cleaned_firm_id = firm_id.strip() if firm_id else None
     if cleaned_firm_id:
-        _resolve_active_firm(
-            db,
-            user,
-            cleaned_firm_id,
-            allowed_roles=None,
-            audit_action="client.list",
-        )
         stmt = stmt.where(Client.firm_id == cleaned_firm_id)
 
     rows = db.execute(stmt).all()
@@ -796,12 +836,69 @@ def accept_invitation(
         db.commit()
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Invitation does not belong to this account.",
+            detail="This invitation cannot be accepted with the signed-in account.",
         )
 
-    authz = AuthorizationService(db)
-    firm_membership = authz.get_active_firm_membership(user.id, invitation.firm_id)
-    if not firm_membership:
+    if invitation.role not in _INVITATION_ALLOWED_ROLES:
+        record_audit_event(
+            db,
+            actor_user_id=user.id,
+            firm_id=invitation.firm_id,
+            matter_id=invitation.matter_id,
+            action="invitation.accept",
+            target_type="invitation",
+            target_id=invitation.id,
+            outcome="denied",
+            metadata={"reason": "invalid_invitation_role"},
+        )
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to accept this invitation.",
+        )
+
+    # Serialize concurrent membership / onboarding changes for this user and matter.
+    db.execute(select(User.id).where(User.id == user.id).with_for_update()).first()
+    db.execute(
+        select(Matter.id).where(Matter.id == invitation.matter_id).with_for_update()
+    ).first()
+
+    matter = db.get(Matter, invitation.matter_id)
+    firm = db.get(Firm, invitation.firm_id)
+    if matter is None or matter.firm_id != invitation.firm_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Invitation not found.",
+        )
+
+    all_firm_memberships = db.scalars(
+        select(FirmMembership).where(FirmMembership.user_id == user.id)
+    ).all()
+    target_firm_membership = next(
+        (fm for fm in all_firm_memberships if fm.firm_id == invitation.firm_id),
+        None,
+    )
+
+    needs_firm_onboarding = False
+    if target_firm_membership is not None:
+        if target_firm_membership.status != "active":
+            record_audit_event(
+                db,
+                actor_user_id=user.id,
+                firm_id=invitation.firm_id,
+                matter_id=invitation.matter_id,
+                action="invitation.accept",
+                target_type="invitation",
+                target_id=invitation.id,
+                outcome="denied",
+                metadata={"reason": "firm_membership_inactive"},
+            )
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You do not have permission to accept this invitation.",
+            )
+    elif len(all_firm_memberships) > 0:
         record_audit_event(
             db,
             actor_user_id=user.id,
@@ -818,12 +915,8 @@ def accept_invitation(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invitation cannot grant access across firms.",
         )
-
-    # Serialize concurrent membership changes on this matter (row lock on PostgreSQL),
-    # matching remove_matter_member() to prevent role-overwrite / last-partner races.
-    db.execute(
-        select(Matter.id).where(Matter.id == invitation.matter_id).with_for_update()
-    ).first()
+    else:
+        needs_firm_onboarding = True
 
     existing = db.scalar(
         select(MatterMembership).where(
@@ -869,6 +962,16 @@ def accept_invitation(
             detail="Invitation has already been used.",
         )
 
+    if needs_firm_onboarding:
+        db.add(
+            FirmMembership(
+                firm_id=invitation.firm_id,
+                user_id=user.id,
+                role=invitation.role,
+                status="active",
+            )
+        )
+
     if existing:
         existing.role = invitation.role
         existing.status = "active"
@@ -893,13 +996,22 @@ def accept_invitation(
         target_type="invitation",
         target_id=invitation.id,
         outcome="succeeded",
-        metadata={"role": invitation.role},
+        metadata={"role": invitation.role, "firm_onboarded": needs_firm_onboarding},
     )
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Invitation could not be applied due to a concurrent update. Please try again.",
+        )
     return InvitationAcceptResponse(
         status="accepted",
         firm_id=invitation.firm_id,
+        firm_name=firm.name if firm else None,
         matter_id=invitation.matter_id,
+        matter_name=matter.name,
         role=invitation.role,
     )
 

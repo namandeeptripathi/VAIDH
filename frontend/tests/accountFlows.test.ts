@@ -4,8 +4,10 @@ import {
   NON_ENUMERATING_RESET_MESSAGE,
   canCreateClientsOrMatters,
   createLatestRequestGuard,
+  formatInvitationAcceptError,
   getMatterCreationFirms,
   getPostAuthRoute,
+  resolveSafePostAuthPath,
   userNeedsOnboarding,
   validateClientCreate,
   validateInvitationAccept,
@@ -326,4 +328,42 @@ test("createLatestRequestGuard invalidates stale requests on firm change or unmo
   guard.cancel();
   assert.equal(guard.isCurrent(first), false);
   assert.equal(guard.isCurrent(second), false);
+});
+
+test("resolveSafePostAuthPath only permits fixed internal post-auth paths", () => {
+  assert.equal(resolveSafePostAuthPath("/invitations/accept"), "/invitations/accept");
+  assert.equal(resolveSafePostAuthPath(" /dashboard "), "/dashboard");
+  assert.equal(resolveSafePostAuthPath("/invitations/accept?token=secret"), null);
+  assert.equal(resolveSafePostAuthPath("https://evil.example"), null);
+  assert.equal(resolveSafePostAuthPath("//evil.example"), null);
+  assert.equal(resolveSafePostAuthPath("/unknown"), null);
+});
+
+test("getPostAuthRoute sends onboarding users to /invitations/accept only when requested safely", () => {
+  assert.equal(getPostAuthRoute({ firms: [], needs_onboarding: true }), "/onboarding");
+  assert.equal(
+    getPostAuthRoute({ firms: [], needs_onboarding: true }, "/invitations/accept"),
+    "/invitations/accept",
+  );
+  assert.equal(
+    getPostAuthRoute({ firms: [], needs_onboarding: true }, "https://evil.example"),
+    "/onboarding",
+  );
+});
+
+test("formatInvitationAcceptError renders actionable messages by status", () => {
+  assert.match(formatInvitationAcceptError(404, "Not found"), /not found/i);
+  assert.match(formatInvitationAcceptError(410, "Expired"), /expired/i);
+  assert.match(
+    formatInvitationAcceptError(409, "Invitation has already been used."),
+    /already been used/i,
+  );
+  assert.match(
+    formatInvitationAcceptError(409, "User is already an active member of this matter."),
+    /already an active member/i,
+  );
+  assert.match(
+    formatInvitationAcceptError(403, "This invitation cannot be accepted with the signed-in account."),
+    /exact invited email/i,
+  );
 });
